@@ -1851,12 +1851,16 @@ endif()
 
 # For CUDA we also build and ship some external projects.
 if (VLLM_GPU_LANG STREQUAL "CUDA")
+    # SM110 (Thor): deepgemm, deepselect, flashmla and flashkda are
+    # sm_90/sm_100/sm_103 only. Each of those cmake files gates its own
+    # build on cuda_archs_loose_intersection(SUPPORT_ARCHS, CUDA_ARCHS),
+    # so including them is harmless on sm_110 - they compile nothing.
     include(cmake/external_projects/deepselect.cmake)
     include(cmake/external_projects/fmha_sm100.cmake)
     include(cmake/external_projects/flashmla.cmake)
     include(cmake/external_projects/flashkda.cmake)
     include(cmake/external_projects/tml_fa4.cmake)
 
-    # vllm-flash-attn should be last as it overwrites some CMake functions
-    include(cmake/external_projects/vllm_flash_attn.cmake)
+    # vllm-flash-attn skipped on sm_110 - using TRITON_MLA instead
+    # include(cmake/external_projects/vllm_flash_attn.cmake)
 endif ()
