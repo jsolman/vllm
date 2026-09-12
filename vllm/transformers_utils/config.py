@@ -193,6 +193,10 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     dots3_note="Dots3NoteConfig",
     k3_dspark="K3DSparkConfig",
     funaudiochat="FunAudioChatConfig",
+    # glm5v uses a vllm-local config class (transformers has no Glm5vConfig).
+    # glm5_next / granite4_vision / hy_v3 configs ship in transformers (>=5.17)
+    # since e3cae8d2ac moved GLM-5.3 configs upstream — no vllm registry entry.
+    glm5v="Glm5vConfig",
     hy_v4="HYV4Config",
     hy_v4_vl="HYV4VLConfig",
     hy_v4_flash="HYV4FlashConfig",
