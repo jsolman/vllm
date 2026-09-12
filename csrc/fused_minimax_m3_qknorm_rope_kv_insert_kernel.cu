@@ -60,6 +60,7 @@
 #include "type_convert.cuh"
 #include "core/vec_dtypes/dtype_fp8.cuh"
 #include "dispatch_utils.h"
+#include "./pdl_sm110_guard.cuh"
 
 #ifdef USE_ROCM
   #include "quantization/w8a8/fp8/amd/quant_utils.cuh"
@@ -1713,9 +1714,9 @@ void launchFusedMiniMaxM3(
   config.stream = stream;
   cudaLaunchAttribute attrs[1];
   attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attrs[0].val.programmaticStreamSerializationAllowed = 1;
+  attrs[0].val.programmaticStreamSerializationAllowed = vllm_stable::disable_pdl_sm110() ? 0 : 1;
   config.attrs = attrs;
-  config.numAttrs = (sm_version >= 90) ? 1 : 0;
+  config.numAttrs = (!vllm_stable::disable_pdl_sm110() && sm_version >= 90) ? 1 : 0;
 
   // The row-group kernel: same bytes, for rotary_dim == 64 on SM80+ (cp.async).
   int const q_heads = rgQHeads(num_tokens, nq);
