@@ -526,7 +526,13 @@ class CudaGraphManager:
                         with (
                             capture_pool(self.pool, self.vllm_config) as pool,
                             torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
+                                graph,
+                                pool,
+                                stream=self._capture_stream(desc),
+                                # thread_local capture_error_mode: unrelated
+                                # in-flight work on other streams must not
+                                # abort capture on Thor/SM110.
+                                capture_error_mode="thread_local",
                             ),
                         ):
                             forward_fn(CUDAGraphMode.FULL)
