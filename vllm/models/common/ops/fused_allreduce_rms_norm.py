@@ -59,6 +59,19 @@ def fused_allreduce_rms_norm(
             return norm(hidden_states), hidden_states
         return norm(hidden_states, residual)
 
+    # SM110 (Tegra Thor): the trtllm fused allreduce launches with PDL
+    # (launch_with_pdl=True below). PDL benefit is marginal at 20 SMs and it
+    # was SUSPECTED (never confirmed) of contributing to instability inside
+    # piecewise CUDA graphs on SM110 - same caution as the tilelang kernels
+    # (pdl_sm110_guard.cuh) and the python-side triton launches
+    # (platforms/cuda.py is_arch_support_pdl). Falls back to the explicit
+    # allreduce + norm path when PDL is unavailable or gated off.
+    if not current_platform.is_arch_support_pdl():
+        reduced = tensor_model_parallel_all_reduce(hidden_states)
+        if residual is None:
+            return norm(reduced), reduced
+        return norm(reduced, residual)
+
     if flashinfer_trtllm_fused_allreduce_norm is not None:
         ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
         if ok:
