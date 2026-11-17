@@ -36,6 +36,16 @@ from vllm.v1.kv_cache_interface import (
 )
 
 
+def _cutedsl_compressor_available() -> bool:
+    """Whether the CuTeDSL sparse compressor may be used on this host."""
+    # The CuTeDSL C128A compressor is not validated on sm_110 (AGX Thor): its
+    # NVVM compilation faults there and the path is implicated in decode NaNs.
+    # Fall back to the portable Triton compressor (the one ROCm uses).
+    from vllm.utils.import_utils import has_cutedsl
+
+    return has_cutedsl()
+
+
 def _prefer_two_stage_compressor() -> bool:
     # Platforms that favor the triton variant of two-stage compressor split.
     # Currently only tested on ROCm
@@ -333,7 +343,11 @@ class DeepseekCompressor(nn.Module):
                 head_dim=self.head_dim,
                 compress_ratio=self.compress_ratio,
             )
-            if current_platform.is_cuda() and self.head_dim == 512:
+            if (
+                current_platform.is_cuda()
+                and self.head_dim == 512
+                and _cutedsl_compressor_available()
+            ):
                 from vllm.models.deepseek_v4.nvidia.ops.sparse_attn_compress_cutedsl import (  # noqa: E501
                     _SPARSE_ATTN_COMPRESS_C128_BLOCK8_KERNEL,
                     _SPARSE_ATTN_COMPRESS_NORM_ROPE_STORE_C4_KERNEL,
@@ -484,19 +498,31 @@ class DeepseekCompressor(nn.Module):
         # cutedsl (head=512) accepts the full-cache flags; triton (indexer/AMD)
         # does not, so the two callables have different signatures.
         compress_norm_rope_store_fn: Any
-        if current_platform.is_cuda() and self.head_dim == 512:
+        if (
+            current_platform.is_cuda()
+            and self.head_dim == 512
+            and _cutedsl_compressor_available()
+        ):
             from .nvidia.ops.sparse_attn_compress_cutedsl import (
                 _SPARSE_ATTN_COMPRESSOR_CUTEDSL_KERNEL,
             )
 
-            # head=512 on CUDA always uses cutedsl, for both the fp8_ds_mla
-            # layout and the plain full-cache layout. The full-cache flags
-            # are consumed only here.
+            # CuTeDSL's sparse compressor requires SM90+; it handles both the
+            # fp8_ds_mla layout and the plain full-cache layout. The
+            # full-cache flags are consumed only here.
             compress_norm_rope_store_fn = _SPARSE_ATTN_COMPRESSOR_CUTEDSL_KERNEL
             extra_kwargs: dict[str, Any] = dict(
                 store_full_kv=store_full_kv,
                 store_full_fp8=store_full_fp8,
                 fp8_scale=fp8_scale,
+            )
+        elif current_platform.is_cuda() and self.head_dim == 512 and store_full_kv:
+            # Indexer path, non-CUDA GPUs, or a CUDA arch without CuTeDSL. The
+            # portable Triton compressor writes the block-scaled fp8_ds_mla
+            # layout only, so a full-row cache has no kernel here.
+            raise NotImplementedError(
+                "DeepSeek V4 full-row KV cache on this CUDA arch requires the "
+                "CuTeDSL sparse compressor; use the fp8_ds_mla KV cache."
             )
         elif self._use_two_stage_fused_compressor:
             # head=512 cr>=128 (no overlap): two-pass split compressor on the

@@ -455,3 +455,39 @@ def test_larger_draft_batch_uses_null_kpool_slots(
     else:
         slots = compute_slots()
     assert slots.tolist() == [24, 9, 42, 19, 36, -1, -1, -1]
+
+def test_gather_block_tables_zeros_tail_beyond_num_blocks():
+    """A shrunk request must not leave the previous occupant's ids behind.
+
+    The gathered destination row is persistent and reused across requests, so
+    ids past ``num_blocks`` keep the previous, longer request's entries unless
+    they are explicitly zeroed. Consumers that read past the live length
+    (strided or block-compressed views) would then see stale blocks.
+    """
+    device = torch.device("cuda")
+    block_tables = BlockTables(
+        block_sizes=[16],
+        max_num_reqs=1,
+        max_num_batched_tokens=16,
+        max_num_blocks_per_group=[8],
+        device=device,
+    )
+    idx_mapping = torch.tensor([0], dtype=torch.int64, device=device)
+
+    # A long request occupies six blocks and is gathered into the shared row.
+    block_tables.append_block_ids(0, ([1, 2, 3, 4, 5, 6],), overwrite=True)
+    block_tables.apply_staged_writes()
+    block_tables.gather_block_tables(idx_mapping, num_reqs_padded=1)
+    torch.accelerator.synchronize()
+    first = block_tables.input_block_tables[0][0].tolist()
+    assert first[:6] == [1, 2, 3, 4, 5, 6]
+
+    # The same slot is reused by a shorter request: the tail must be cleared.
+    block_tables.append_block_ids(0, ([9],), overwrite=True)
+    block_tables.apply_staged_writes()
+    block_tables.gather_block_tables(idx_mapping, num_reqs_padded=1)
+    torch.accelerator.synchronize()
+
+    row = block_tables.input_block_tables[0][0].tolist()
+    assert row[0] == 9
+    assert row[1:] == [0] * (len(row) - 1), f"stale tail survived: {row[:8]}"
