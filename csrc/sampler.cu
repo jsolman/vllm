@@ -485,7 +485,16 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
         auto logit = smemFinal.items.logits[i];
         for (int j = 0; j < smemFinalDstIdx[0]; j++) {
           auto otherLogit = smemFinal.items.logits[j];
-          if (logit < otherLogit || (logit == otherLogit && i < j)) {
+          // Tie-break by the ORIGINAL COLUMN INDEX, not by the slot: the
+          // candidates are registered with atomicAdd, so slot order is the
+          // nondeterministic thread-arrival order. Using the slot made the
+          // selection of exactly-tied candidates nondeterministic, and the
+          // reference breaks such ties by the LOWEST column index
+          // (torch.topk over (scores + bias)); comparing stored indices
+          // reproduces the reference and is deterministic.
+          if (logit < otherLogit ||
+              (logit == otherLogit &&
+               smemFinal.items.indices[i] < smemFinal.items.indices[j])) {
             outIndex++;
           }
         }
