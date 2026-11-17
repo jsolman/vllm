@@ -988,6 +988,7 @@ class CompilationConfig:
         "vllm::nemotron_shortcut_gdp",
         "vllm::nemotron_shortcut_sdsa_indexer",
         "vllm::sparse_attn_indexer",
+        "vllm::kda_attn_with_output",
         "vllm::rocm_aiter_sparse_attn_indexer",
         "vllm::deepseek_v4_attention",
         "vllm::hpc_rope_norm_forward",

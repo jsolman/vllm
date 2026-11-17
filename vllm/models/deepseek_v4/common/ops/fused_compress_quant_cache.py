@@ -36,6 +36,10 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
+from vllm.v1.attention.ops.fp8e4nv import (
+    FP8E4NV_EXTERN_LIBS,
+    convert_to_fp8e4m3,
+)
 
 if current_platform.is_rocm():
     from vllm.platforms.rocm import _ON_GFX950
@@ -89,39 +93,36 @@ def compress_norm_rope_store_triton(
     Picks one of the three kernels in this module based on `head_dim` and
     `use_fp4_cache`. Identical launch signature for all three.
     """
+    fp8_software_conv = (
+        current_platform.is_cuda()
+        and current_platform.has_device_capability(75)
+        and not current_platform.has_device_capability(89)
+    )
     if head_dim == 512:
         kernel = _fused_kv_compress_norm_rope_insert_sparse_attn
         num_warps = 4
-        kernel_kwargs = {"SANITIZE_CACHE_NANS": _ON_GFX950}
+        kernel_kwargs = {
+            "SANITIZE_CACHE_NANS": _ON_GFX950,
+            "FP8_SOFTWARE_CONV": fp8_software_conv,
+        }
         if kv_cache.dtype == torch.float8_e4m3fn:
             kernel_kwargs.update(_plain_fp8_store_kwargs(kv_cache, fp8_scale))
             token_stride = kv_cache.stride(1)
-    else:
-        _FUSED_KV_COMPRESS_NORM_ROPE_INSERT_INDEXER_TRITON_KERNEL(
-            state_cache=state_cache,
-            num_actual=num_actual,
-            token_to_req_indices=token_to_req_indices,
-            positions=positions,
-            slot_mapping=slot_mapping,
-            block_table=block_table,
-            block_size=block_size,
-            state_width=state_width,
-            cos_sin_cache=cos_sin_cache,
-            kv_cache=kv_cache,
-            k_cache_metadata=k_cache_metadata,
-            pdl_kwargs=pdl_kwargs,
-            head_dim=head_dim,
-            rope_head_dim=rope_head_dim,
-            compress_ratio=compress_ratio,
-            overlap=overlap,
-            use_fp4_cache=use_fp4_cache,
-            rms_norm_weight=rms_norm_weight,
-            rms_norm_eps=rms_norm_eps,
-            quant_block=quant_block,
-            token_stride=token_stride,
-            scale_dim=scale_dim,
+        launch_kwargs = (
+            {"extern_libs": FP8E4NV_EXTERN_LIBS} if fp8_software_conv else {}
         )
-        return
+    elif use_fp4_cache:
+        kernel = _fused_kv_compress_norm_rope_insert_indexer_mxfp4_attn
+        num_warps = 1
+        kernel_kwargs = {}
+        launch_kwargs = {}
+    else:
+        kernel = _fused_kv_compress_norm_rope_insert_indexer_attn
+        num_warps = 1
+        kernel_kwargs = {"FP8_SOFTWARE_CONV": fp8_software_conv}
+        launch_kwargs = (
+            {"extern_libs": FP8E4NV_EXTERN_LIBS} if fp8_software_conv else {}
+        )
 
     kernel[(num_actual,)](
         # state cache
@@ -160,6 +161,7 @@ def compress_norm_rope_store_triton(
         num_warps=num_warps,
         **kernel_kwargs,
         **pdl_kwargs,
+        **launch_kwargs,
     )
 
 
@@ -205,6 +207,7 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
     fp8_scale_ptr=None,
     STORE_PLAIN_FP8: tl.constexpr = False,
     PLAIN_FP8_MAX: tl.constexpr = 0.0,
+    FP8_SOFTWARE_CONV: tl.constexpr = False,
 ):
     """Fused compress → RMSNorm → FP8 quant (nope) → RoPE → bf16 store (rope).
 
@@ -333,8 +336,11 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
     inv_scales_col = tl.reshape(inv_scales, (N_QUANT_BLOCKS, 1))
     x_scaled = quant_2d * inv_scales_col
     x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    x_fp8 = x_clamped.to(tl.float8e4nv)
-    x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
+    if FP8_SOFTWARE_CONV:
+        x_uint8 = convert_to_fp8e4m3(x_clamped)
+    else:
+        x_fp8 = x_clamped.to(tl.float8e4nv)
+        x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
     x_uint8_flat = tl.reshape(x_uint8, (TRITON_BLOCK_SIZE,))
 
     nope_mask = block < NOPE_HEAD_DIM
@@ -535,6 +541,7 @@ def _finalize_norm_rope_quant_store_sparse_attn(
     fp8_scale_ptr=None,
     STORE_PLAIN_FP8: tl.constexpr = False,
     PLAIN_FP8_MAX: tl.constexpr = 0.0,
+    FP8_SOFTWARE_CONV: tl.constexpr = False,
 ):
     """Stage 2: read compressed_kv[512] from scratch buffer, then
     RMSNorm + FP8 quant (nope) + RoPE + bf16 store, or a plain fp8 row
@@ -602,10 +609,11 @@ def _finalize_norm_rope_quant_store_sparse_attn(
     inv_scales = tl.exp2(-exponents)
     x_scaled = quant_2d * tl.reshape(inv_scales, (N_QUANT_BLOCKS, 1))
     x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    x_uint8 = tl.reshape(
-        x_clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True),
-        (TRITON_BLOCK_SIZE,),
-    )
+    if FP8_SOFTWARE_CONV:
+        x_uint8 = convert_to_fp8e4m3(x_clamped)
+    else:
+        x_uint8 = x_clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    x_uint8 = tl.reshape(x_uint8, (TRITON_BLOCK_SIZE,))
     tl.store(fp8_ptr + block, x_uint8, mask=block < NOPE_HEAD_DIM)
 
     scale_idx = tl.arange(0, N_QUANT_BLOCKS)
@@ -665,6 +673,11 @@ def _launch_two_stage_sparse_attn_compressor(
     if kv_cache.dtype == torch.float8_e4m3fn:
         plain_kwargs = _plain_fp8_store_kwargs(kv_cache, fp8_scale)
         token_stride = kv_cache.stride(1)
+    fp8_software_conv = (
+        current_platform.is_cuda()
+        and current_platform.has_device_capability(75)
+        and not current_platform.has_device_capability(89)
+    )
     num_splits = _pick_compress_num_splits(num_actual, compress_ratio, head_dim)
     head_tile = head_dim // num_splits
     scratch = compress_scratch[:num_actual]
@@ -708,7 +721,9 @@ def _launch_two_stage_sparse_attn_compressor(
         SCALE_DIM=scale_dim,
         KV_BLOCK_STRIDE=kv_cache.stride(0),
         SANITIZE_CACHE_NANS=_ON_GFX950,
+        FP8_SOFTWARE_CONV=fp8_software_conv,
         **plain_kwargs,
+        **({"extern_libs": FP8E4NV_EXTERN_LIBS} if fp8_software_conv else {}),
     )
 
 
@@ -846,6 +861,7 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
     SCALE_DIM: tl.constexpr,  # 4 for indexer (1 float32)
     KV_BLOCK_STRIDE: tl.constexpr,
     MX_SCALE: tl.constexpr,  # store the scale as 4 packed UE8M0 bytes
+    FP8_SOFTWARE_CONV: tl.constexpr = False,
 ):
     """Fused compress → RMSNorm → RoPE → FP8 quant → store.
 
@@ -975,8 +991,10 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
 
     x_scaled = result_bf16 * inv_scale
     x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    x_fp8 = x_clamped.to(tl.float8e4nv)
-    x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
+    if FP8_SOFTWARE_CONV:
+        x_uint8 = convert_to_fp8e4m3(x_clamped)
+    else:
+        x_uint8 = x_clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
 
     tl.store(fp8_ptr + block, x_uint8, mask=mask)
 
