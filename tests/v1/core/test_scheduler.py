@@ -10005,3 +10005,40 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
     assert [call.args[0].events for call in publisher.publish.call_args_list] == [
         [ECRemoved(mm_hashes=["cached"], medium="GPU")]
     ]
+
+
+def test_async_scheduling_reserves_a_lookahead_slot_for_decode():
+    """Async scheduling runs one step ahead of ``num_computed_tokens``.
+
+    The SchedulerOutput for exec(k) is built while the scheduler still believes
+    the worker has written through position P-1, so a write at a block boundary
+    lands in a block whose column does not exist yet: the slot mapping resolves
+    to the null slot and the KV write is lost. Reserve one token of lookahead
+    whenever async scheduling drives a decode step.
+    """
+    scheduler = create_scheduler(
+        async_scheduling=True, block_size=4, max_num_batched_tokens=16
+    )
+    req = create_requests(num_requests=1, num_tokens=4)[0]
+    scheduler.add_request(req)
+
+    calls: list[dict] = []
+    orig = scheduler.kv_cache_manager.allocate_slots
+
+    def spy(*args, **kwargs):
+        result = orig(*args, **kwargs)
+        calls.append(dict(kwargs))
+        return result
+
+    scheduler.kv_cache_manager.allocate_slots = spy
+
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(req_ids=[req.request_id], sampled_token_ids=[[1]]),
+    )
+    calls.clear()
+
+    scheduler.schedule()  # one decode step
+    assert calls, "the decode step did not allocate slots"
+    assert calls[0]["num_lookahead_tokens"] >= 1, calls[0]
