@@ -927,10 +927,31 @@ class Scheduler(SchedulerInterface):
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
+                    # Async scheduling: the schedule that produces exec(k)'s
+                    # SchedulerOutput runs while num_computed is still one
+                    # token behind the position the worker writes at exec(k).
+                    # When that position starts a new block its table column
+                    # does not exist yet: a pristine row's slot mapping reads
+                    # the null slot, and a recycled row's gathered column is
+                    # zeroed, so the KV write is lost and the window reads a
+                    # null row. Reserving one token of lookahead makes the
+                    # boundary block exist in the same SchedulerOutput that
+                    # carries the boundary token. The gate must be
+                    # async_scheduling itself: num_output_placeholders is 0 at
+                    # schedule time (placeholders are added in
+                    # _update_after_schedule), so a placeholder-count-based
+                    # reserve never fires.
+                    lookahead_tokens = self.num_lookahead_tokens
+                    if (
+                        lookahead_tokens < 1
+                        and self.scheduler_config.async_scheduling
+                        and not request.is_prefill_chunk
+                    ):
+                        lookahead_tokens = 1
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=lookahead_tokens,
                     )
 
                     if new_blocks is not None:
