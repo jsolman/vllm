@@ -54,8 +54,13 @@ from vllm.utils.deep_gemm import (
     fp8_fp4_paged_mqa_logits,
     get_paged_mqa_logits_metadata,
     has_deep_gemm,
+    is_deep_gemm_supported,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
+)
+from vllm.v1.attention.ops.mqa_logits_triton import (
+    fp8_mqa_logits_triton,
+    fp8_paged_mqa_logits_triton,
 )
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import round_up
@@ -390,6 +395,16 @@ def as_fp32_logits(logits: torch.Tensor, row_ends: torch.Tensor) -> torch.Tensor
         logits, out, row_ends.contiguous(), logits.stride(0), BLOCK=block
     )
     return out
+
+
+def use_deep_gemm() -> bool:
+    """Whether the DeepGEMM MQA-logits kernels may be used.
+
+    DeepGEMM is unavailable on some CUDA targets (notably sm_110); the FP8
+    K-cache paths then fall back to the Triton MQA-logits kernels, which
+    produce the same [rows, K] logits in absolute column space.
+    """
+    return has_deep_gemm() and is_deep_gemm_supported()
 
 
 def _decode_chunk_ranges(
@@ -917,16 +932,34 @@ def sparse_attn_indexer(
                             prefill_weights[tokens],
                             logits_dtype,
                         )
-                        row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
-                        logits = fp8_fp4_mqa_logits(
-                            (q_slice_cast[rows], q_scale_rows),
-                            (k_quant_cast, k_scale_cast),
-                            chunk_weights,
-                            cu_seqlen_ks[rows],
-                            cu_seqlen_ke[rows],
-                            chunk.max_seqlen_k,
-                            logits_dtype=logits_dtype,
-                        )
+                        # Row bounds must live in the SAME column space as the
+                        # logits: DeepGEMM returns compressed rows spanning
+                        # [ks, ke), so its bounds are relative; the Triton
+                        # fallback returns absolute [rows, K] columns, so its
+                        # bounds are the absolute token range. Mixing them makes
+                        # the candidate selector score unreachable columns and
+                        # admit the wrong blocks.
+                        if use_deep_gemm():
+                            row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                            logits = fp8_fp4_mqa_logits(
+                                (q_slice_cast[rows], q_scale_rows),
+                                (k_quant_cast, k_scale_cast),
+                                chunk_weights,
+                                cu_seqlen_ks[rows],
+                                cu_seqlen_ke[rows],
+                                chunk.max_seqlen_k,
+                                logits_dtype=logits_dtype,
+                            )
+                        else:
+                            row_starts = cu_seqlen_ks[rows]
+                            row_ends = cu_seqlen_ke[rows]
+                            logits = fp8_mqa_logits_triton(
+                                q_slice_cast[rows],
+                                (k_quant_cast, k_scale_cast),
+                                chunk_weights.float(),
+                                cu_seqlen_ks[rows],
+                                cu_seqlen_ke[rows],
+                            )
                         # DeepSelect ranks the bf16 logits in place of their exact
                         # fp32 copy; fp32 logits keep the per-row top-k.
                         use_deep_select = (
@@ -1128,17 +1161,38 @@ def sparse_attn_indexer(
                 weights[:num_padded_tokens],
                 logits_dtype,
             )
-            logits = fp8_fp4_paged_mqa_logits(
-                (padded_q_quant_cast, padded_q_scale),
-                kv_cache,
-                decode_weights,
-                seq_lens,
-                decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len=max_model_len,
-                logits_dtype=logits_dtype,
-                indices=decode_metadata.indices,
-            )
+            if use_deep_gemm():
+                logits = fp8_fp4_paged_mqa_logits(
+                    (padded_q_quant_cast, padded_q_scale),
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    max_model_len=max_model_len,
+                    logits_dtype=logits_dtype,
+                    indices=decode_metadata.indices,
+                )
+            else:
+                # Triton fallback: fp32 scales and fp32 weights off SM100.
+                # Absolute [rows, max_model_len] logits, so earlier row-end
+                # compression does not apply.
+                if decode_metadata.indices is not None:
+                    raise NotImplementedError(
+                        "fp8_paged_mqa_logits triton fallback has no varlen "
+                        "indices path (decode-context-parallel)."
+                    )
+                context_lens = (
+                    seq_lens[:, -1].contiguous() if seq_lens.ndim == 2 else seq_lens
+                )
+                logits = fp8_paged_mqa_logits_triton(
+                    padded_q_quant_cast,
+                    kv_cache,
+                    decode_weights.float(),
+                    context_lens,
+                    decode_metadata.block_table,
+                    max_model_len,
+                )
             # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
             # one context length per row.
             if dcp_world_size != 1 or not get_indexer_topk(
@@ -1346,10 +1400,17 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
-        if current_platform.is_cuda() and not has_deep_gemm():
+        if (
+            current_platform.is_cuda()
+            and not has_deep_gemm()
+            and self.use_fp4_cache
+        ):
+            # FP8 K caches have a Triton MQA-logits fallback that matches the
+            # non-MX format this layer produces off SM100. The FP4 /
+            # MX-scaled cache has none (SM100-class hardware only).
             raise RuntimeError(
-                "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
-                "the current vLLM environment."
+                "Sparse Attention Indexer CUDA op requires DeepGEMM support "
+                "in the current vLLM environment for MXFP4 indexer caches."
             )
 
         if vllm_config.kernel_config.enable_jit_warmup:

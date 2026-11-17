@@ -3,6 +3,7 @@
 """Top-k kernels for the DSA sparse attention indexer."""
 
 import functools
+import os
 
 import torch
 
@@ -13,6 +14,39 @@ from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.worker.workspace import current_workspace_manager
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
+
+# Canonicalise the decode top-k's output ORDER: the kernels return the
+# selected positions in thread-arrival order, which varies run to run, and the
+# sparse attention reduces over them, so the same request can yield slightly
+# different BF16 rounding. Sorting makes that reduction reproducible. It is a
+# permutation of the already-selected positions - no position is added,
+# dropped or re-ranked - and it is OFF by default: it costs a sort on every
+# decode step and buys only reproducibility, which is not a property the
+# serving stack needs. Enable to isolate run-to-run differences.
+_CANONICAL_TOPK = os.environ.get("VLLM_DSV41_CANONICAL_TOPK", "0") == "1"
+
+
+def _sort_topk_rows(out: torch.Tensor) -> None:
+    """Sort each row's selected positions ascending, in place.
+
+    The -1 padding must stay at the END, so only the valid prefix is sorted.
+    """
+    if out.numel() == 0:
+        return
+    valid = (out >= 0).sum(dim=1)
+    if int(valid.min()) == out.shape[1] and int(valid.max()) == out.shape[1]:
+        # Every row is full. The IN-PLACE sort (out.sort(dim=1)) silently
+        # leaves an int32 CUDA tensor of this shape unchanged in this build;
+        # the out-of-place form is correct, so sort and copy back.
+        out.copy_(torch.sort(out, dim=1).values)
+        return
+    # Ragged: replace the padding with a large sentinel, sort stably so valid
+    # entries keep their relative order among equal values, then restore -1.
+    sentinel = torch.iinfo(torch.int32).max
+    padded = torch.where(out >= 0, out, torch.full_like(out, sentinel))
+    order = torch.argsort(padded.to(torch.int64), dim=1, stable=True)
+    out.copy_(torch.gather(padded, 1, order))
+    out.copy_(torch.where(out == sentinel, torch.full_like(out, -1), out))
 
 # cooperative_topk's hard row limit: one cluster wave covers at most this many
 # rows. "auto" uses cooperative_topk for every batch within the limit and falls
@@ -418,6 +452,8 @@ class SparseIndexerTopk(torch.nn.Module):
         else:
             assert backend == "per_row", f"unknown topk backend: {backend}"
             self._per_row(logits, seq_lens, next_n, topk_indices, topk_tokens)
+        if _CANONICAL_TOPK:
+            _sort_topk_rows(topk_indices)
 
     @staticmethod
     def _per_row(
