@@ -1024,3 +1024,24 @@ def test_kv_cache_dtype_skip_layers(monkeypatch, dist_init, workspace_init):
     for i, layer in enumerate(model.model.decoder.layers):
         expected = "auto" if str(i) in ["0", "2"] else "fp8"
         assert layer.self_attn.attn.kv_cache_dtype == expected
+
+
+def test_fp8_marlin_keeps_raw_weights_for_is_bmm_layers():
+    """DSv4.1 wo_a (is_bmm) must keep its raw block-FP8 weight and scale."""
+    weight = torch.zeros(4, 8, dtype=torch.float8_e4m3fn)
+    calls: list[Any] = []
+    method = SimpleNamespace(
+        use_marlin=True,
+        block_quant=True,
+        fp8_linear=SimpleNamespace(process_weights_after_loading=calls.append),
+    )
+
+    bmm_layer = SimpleNamespace(weight=weight, is_bmm=True)
+    Fp8LinearMethod.process_weights_after_loading(method, bmm_layer)
+    assert calls == []
+    assert bmm_layer.weight is weight
+    assert bmm_layer.input_scale is None
+
+    other_layer = SimpleNamespace(weight=weight, is_bmm=False)
+    Fp8LinearMethod.process_weights_after_loading(method, other_layer)
+    assert calls == [other_layer]
