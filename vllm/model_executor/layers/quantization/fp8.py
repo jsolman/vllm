@@ -370,6 +370,14 @@ class Fp8LinearMethod(LinearMethodBase):
             return
 
         if self.use_marlin:
+            if getattr(layer, "is_bmm", False):
+                # The DeepSeek V4/V4.1 attention o_proj consumes the RAW
+                # block-fp8 weight and its per-block scale (dequantised in
+                # `_get_cached_wo_a_bf16`). The Marlin repack rewrites the
+                # weight into a packed layout that cannot be reshaped back into
+                # the grouped form, so leave the loaded tensors untouched.
+                layer.input_scale = None
+                return
             if not self.block_quant:
                 # Canonicalize to (K, N) for the kernel.
                 replace_parameter(layer, "weight", layer.weight.t())
