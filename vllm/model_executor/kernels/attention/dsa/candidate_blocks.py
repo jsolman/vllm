@@ -214,6 +214,18 @@ def select_candidate_blocks(
     if use_deep_select:
         deep_select_topk(scores, topk_blocks, end=valid_blocks, output_idx=out)
         return
+    # The scores buffer is allocated UNINITIALISED and the score kernel writes
+    # only each row's valid blocks (stores masked with `blocks < num_blocks`).
+    # Ranking all min(topk_blocks, nblocks) columns therefore also ranks the
+    # invalid ones, whose values are whatever the allocator left there. That is
+    # harmless in prefill (every block is valid) but NOT in decode, where the
+    # candidate region is scored far past the written extent: the top-k then
+    # picks an arbitrary subset and the decode reads a different candidate set
+    # every run. Masking them to -inf makes the selection depend on the valid
+    # blocks alone.
+    arange = torch.arange(nblocks, device=scores.device)
+    valid_mask = arange.unsqueeze(0) < valid_blocks.unsqueeze(1)
+    scores = scores.masked_fill(~valid_mask, float("-inf"))
     # Keep the existing top-k tie behavior.
     top = scores.topk(min(topk_blocks, nblocks), dim=-1)
     _store_candidates_kernel[(rows, triton.cdiv(topk_blocks, 256))](
