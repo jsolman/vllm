@@ -9,7 +9,7 @@ import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
 from vllm.v1.utils import ConstantList
@@ -1003,3 +1003,86 @@ def test_pp_microbatch_cap_progress(unchunked: str | None):
         steps.append(scheduler.schedule().total_num_scheduled_tokens)
     assert sum(steps) == 400 and 0 not in steps
     assert not unchunked or steps == [400]
+
+
+def test_empty_spec_output_row_refunds_placeholders():
+    """An empty async output row for a spec step must give back the output
+    slots reserved at schedule time (previously both num_output_placeholders
+    and num_computed_tokens leaked)."""
+    scheduler = create_scheduler(async_scheduling=True, num_speculative_tokens=3)
+    (request,) = create_requests(num_requests=1, num_tokens=1, max_tokens=16)
+    req_id = request.request_id
+    scheduler.add_request(request)
+
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=[req_id],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert request.num_output_tokens == 1
+    assert request.num_computed_tokens == 1
+
+    scheduler.update_draft_token_ids(DraftTokenIds([req_id], [[1, 2, 3]]))
+    out = scheduler.schedule()
+    assert out.scheduled_spec_decode_tokens[req_id] == [1, 2, 3]
+    # One sampled slot plus three draft slots reserved at schedule time.
+    assert request.num_output_placeholders == 4
+    assert request.num_computed_tokens == 5
+
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=[req_id],
+            sampled_token_ids=[[]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert request.num_output_placeholders == 0
+    assert request.num_computed_tokens == 1
+    assert request.num_output_tokens == 1
+
+
+def test_empty_output_row_refunds_sampled_placeholder():
+    """A non-spec empty async output row refunds the sampled placeholder and
+    rolls back the matching num_computed_tokens."""
+    scheduler = create_scheduler(async_scheduling=True)
+    (request,) = create_requests(num_requests=1, num_tokens=1, max_tokens=16)
+    req_id = request.request_id
+    scheduler.add_request(request)
+
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=[req_id],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    out = scheduler.schedule()
+    assert request.num_output_placeholders == 1
+    assert request.num_computed_tokens == 2
+
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=[req_id],
+            sampled_token_ids=[[]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert request.num_output_placeholders == 0
+    assert request.num_computed_tokens == 1
+    assert request.num_output_tokens == 1
