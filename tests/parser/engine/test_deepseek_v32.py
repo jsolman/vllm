@@ -289,7 +289,16 @@ class TestStreaming:
 
 class TestMissingFunctionCallsWrapper:
     """An invoke without the ``<｜DSML｜function_calls>`` wrapper is still a
-    tool call (V3.2 counterpart of #48931)."""
+    tool call (V3.2 counterpart of #48931).
+
+    Recovery is only attempted for names the request declared (the invoke
+    marker has no dedicated special token, so prose quoting it must not be
+    misparsed as a tool call), so these tests declare ``fn``.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _declare_fn(self, mock_request):
+        mock_request.tools = [_make_tool("fn", {"k": {"type": "string"}})]
 
     def test_non_streaming(self, mock_tokenizer, mock_request):
         text = _invoke("fn", _param("k", "true", "v"))

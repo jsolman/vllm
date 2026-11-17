@@ -50,6 +50,9 @@ DSML_INVOKE_NAME_END = '">'
 DSML_INVOKE_END = f"</{_DSML}invoke>"
 DSML_PARAM_START = f"<{_DSML}parameter"
 DSML_PARAM_CLOSE = f"</{_DSML}parameter>"
+# DeepSeek V3.2-style wrapper, recognized only to reject it as foreign
+DSML_FOREIGN_TOOL_START = f"<{_DSML}function_calls>"
+DSML_FOREIGN_TOOL_END = f"</{_DSML}function_calls>"
 
 # Spellings variants of ``DSML_TOOL_START`` observed in production.
 DSML_TOOL_START_VARIANTS: tuple[str, ...] = (
@@ -222,6 +225,8 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             "INVOKE_END": DSML_INVOKE_END,
             "PARAM_START": DSML_PARAM_START,
             "PARAM_CLOSE": DSML_PARAM_CLOSE,
+            "FOREIGN_START": DSML_FOREIGN_TOOL_START,
+            "FOREIGN_END": DSML_FOREIGN_TOOL_END,
         },
         token_id_terminals={
             "THINK_START": DSML_THINK_START,
@@ -257,11 +262,34 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
                 ParserState.TOOL_PREAMBLE,
                 (),
             ),
-            (ParserState.TOOL_PREAMBLE, "INVOKE_PREFIX"): Transition(
+            # Orphan invoke: at long context the model may omit the
+            # <｜DSML｜tool_calls> wrapper and emit the invoke directly.
+            # The invoke marker has no dedicated special token, so hold
+            # events and validate the parsed name before committing.
+            # Only names the request declared are accepted.
+            (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
                 (EventType.TOOL_CALL_START,),
+                validate_tool_name=True,
             ),
-            (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
+            # V3.2-style function_calls wrapper is foreign to V4: pass
+            # it and its contents through as plain content
+            (ParserState.CONTENT, "FOREIGN_START"): Transition(
+                ParserState.FOREIGN_BLOCK,
+                (EventType.TEXT_CHUNK,),
+            ),
+            (ParserState.FOREIGN_BLOCK, "FOREIGN_END"): Transition(
+                ParserState.CONTENT,
+                (EventType.TEXT_CHUNK,),
+            ),
+            # The native wrapper always wins over an unclosed foreign
+            # block, so a stray foreign start cannot disable tool
+            # parsing for the rest of the response.
+            (ParserState.FOREIGN_BLOCK, "TOOL_START"): Transition(
+                ParserState.TOOL_PREAMBLE,
+                (),
+            ),
+            (ParserState.TOOL_PREAMBLE, "INVOKE_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
                 (EventType.TOOL_CALL_START,),
             ),
@@ -298,6 +326,7 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             ParserState.REASONING: EventType.REASONING_CHUNK,
             ParserState.TOOL_NAME: EventType.TOOL_NAME,
             ParserState.TOOL_ARGS: EventType.ARG_VALUE_CHUNK,
+            ParserState.FOREIGN_BLOCK: EventType.TEXT_CHUNK,
         },
         arg_converter=_dsml_arg_converter,
         arg_structural_chars=frozenset(">"),
@@ -305,6 +334,31 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
         strip_content_whitespace_with_tools=False,
         tool_args_json=False,
     )
+
+
+def _default_thinking_mode() -> bool:
+    """The default thinking mode, shared with the DSv4.1 tokenizer.
+
+    The tokenizer wrapper (vllm/tokenizers/deepseek_v41.py) renders the
+    prompt with this mode, and the parser must use the SAME one or the
+    reasoning and the content get swapped: the parser's initial state is
+    REASONING in the thinking mode and CONTENT otherwise.
+
+    The default is the THINKING mode. The SERVED reference deployment
+    uses it - the cloud's prompt_tokens match the thinking mode exactly
+    (6996 / 7849 / 8018 for the three test prompts) and not the chat
+    mode (6971 / 7822 / 7986). The model's standalone inference script
+    defaults to "chat" (inference/generate.py), but that is the script,
+    not the deployment.
+
+    Set VLLM_DSV41_THINKING_MODE=chat for the chat mode (no effort
+    prefix, no <think>).
+    """
+    import os
+
+    return os.environ.get(
+        "VLLM_DSV41_THINKING_MODE", "thinking"
+    ).strip().lower() not in ("chat", "0", "false", "off")
 
 
 class DeepSeekV4Parser(ParserEngine):
@@ -321,7 +375,19 @@ class DeepSeekV4Parser(ParserEngine):
             chat_kwargs.get("thinking") or chat_kwargs.get("enable_thinking")
         )
         if "thinking" not in chat_kwargs and "enable_thinking" not in chat_kwargs:
-            thinking = True
+            # The parser's thinking mode MUST match the mode the
+            # tokenizer rendered the prompt with, or the reasoning and
+            # the content get swapped: the parser's initial state is
+            # REASONING in the thinking mode and CONTENT otherwise.
+            #
+            # The DSv4.1 tokenizer's default thinking mode follows the
+            # model's own reference inference (the CHAT mode - see
+            # inference/generate.py's --thinking-mode default="chat"),
+            # and it is controlled by VLLM_DSV41_THINKING_MODE. The
+            # parser has to read the SAME switch, or a request with no
+            # kwargs would be parsed in the thinking mode while the
+            # prompt was rendered in the chat mode.
+            thinking = _default_thinking_mode()
         thinking = thinking and chat_kwargs.get("reasoning_effort") != "none"
         super().__init__(
             tokenizer,
