@@ -63,6 +63,14 @@ class EngramConfig:
 
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
+        if self.disk_offload:
+            if self.dp_shared_memory or self.use_thp or self.embedding_across_dp:
+                raise ValueError(
+                    "disk_offload cannot be combined with dp_shared_memory, "
+                    "use_thp or embedding_across_dp"
+                )
+            # The tables stay on disk, so there is no host copy to offload.
+            self.cpu_offload = False
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
@@ -90,8 +98,13 @@ class EngramConfig:
         if self.disk_offload:
             from vllm.platforms import current_platform
 
-            if field != "ple_layer_ids" or not current_platform.is_cuda():
-                raise ValueError("disk_offload requires a Qwen4Exp model on CUDA")
+            if (
+                field not in ("ple_layer_ids", "engram_layer_ids")
+                or not current_platform.is_cuda()
+            ):
+                raise ValueError(
+                    "disk_offload requires a Qwen4Exp or DeepSeek V4.1 model on CUDA"
+                )
 
     def resolve_dp_shared_memory(self, parallel_config: "ParallelConfig") -> None:
         """Share host tables by default wherever the configuration permits."""

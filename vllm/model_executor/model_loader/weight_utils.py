@@ -940,6 +940,26 @@ def _local_snapshot_dirs(model_name_or_path: str, cache_dir: str | None) -> list
     return [path for path in snapshots.iterdir() if path.is_dir()]
 
 
+def local_checkpoint_dir(
+    model_name_or_path: str,
+    revision: str | None = None,
+    cache_dir: str | None = None,
+) -> Path | None:
+    """The local directory of an already-downloaded checkpoint, or None."""
+    if os.path.isdir(model_name_or_path):
+        return Path(model_name_or_path)
+    with suppress(OSError, ValueError):
+        return Path(
+            hf_api().snapshot_download(
+                model_name_or_path,
+                revision=revision,
+                cache_dir=cache_dir,
+                local_files_only=True,
+            )
+        )
+    return None
+
+
 def drop_checkpoint_cache(
     model_name_or_path: str,
     revision: str | None = None,
