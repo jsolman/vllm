@@ -2158,3 +2158,134 @@ def test_hc_expand_preserves_bits_in_eager_and_graph(
     x.copy_(torch.randn_like(x))
     graph.replay()
     check(captured)
+
+def test_hc_prenorm_gemm_falls_back_when_deepgemm_unsupported(monkeypatch):
+    """DeepGEMM covers only Hopper/Blackwell; sm_110 has none.
+
+    ``_hc_prenorm_gemm_outputs`` computes
+    ``use_deep_gemm = is_deep_gemm_supported() or not use_tilelang_fallback``,
+    so a caller that hardcodes ``use_tilelang_fallback=False`` forces the
+    DeepGEMM kernel and raises on this hardware. This pins the contract that
+    ``mhc_pre_broadcast_tilelang`` relies on: requesting the fallback routes
+    to the tilelang kernel when DeepGEMM is unavailable.
+    """
+    import torch
+
+    import vllm.model_executor.kernels.mhc.tilelang_kernels as tilelang_kernels
+    import vllm.utils.deep_gemm as deep_gemm
+    from vllm.model_executor.kernels.mhc.tilelang import _hc_prenorm_gemm_outputs
+
+    used = {}
+
+    monkeypatch.setattr(deep_gemm, "is_deep_gemm_supported", lambda: False)
+
+    def _no_deep_gemm(*args, **kwargs):
+        raise AssertionError("the DeepGEMM kernel must not run without DeepGEMM")
+
+    monkeypatch.setattr(deep_gemm, "tf32_hc_prenorm_gemm", _no_deep_gemm)
+
+    def _record_tilelang_kernel(x, fn, out, sqrsum, hidden_size, hc_mult):
+        used["tilelang"] = True
+        out.zero_()
+        sqrsum.zero_()
+
+    monkeypatch.setattr(
+        tilelang_kernels, "_HC_PRENORM_GEMM_TILELANG_KERNEL", _record_tilelang_kernel
+    )
+
+    hidden_size, hc_mult, num_tokens = 128, 2, 4
+    x = torch.zeros(num_tokens, hidden_size * hc_mult)
+    fn = torch.zeros(hc_mult, hidden_size * hc_mult)
+
+    out, sqrsum = _hc_prenorm_gemm_outputs(
+        x, fn, hidden_size=hidden_size, hc_mult=hc_mult, use_tilelang_fallback=True
+    )
+    assert used.get("tilelang") is True
+    assert out.shape == (1, num_tokens, hc_mult)
+
+
+def test_hc_prenorm_gemm_forced_deepgemm_still_raises(monkeypatch):
+    """``use_tilelang_fallback=False`` must still go straight to DeepGEMM.
+
+    Guards the opposite direction: the fallback flag has to keep meaning
+    something, otherwise a real regression would be invisible.
+    """
+    import torch
+
+    import vllm.utils.deep_gemm as deep_gemm
+    from vllm.model_executor.kernels.mhc.tilelang import _hc_prenorm_gemm_outputs
+
+    called = {}
+
+    monkeypatch.setattr(deep_gemm, "is_deep_gemm_supported", lambda: False)
+
+    def _record(*args, **kwargs):
+        called["deep_gemm"] = True
+
+    monkeypatch.setattr(deep_gemm, "tf32_hc_prenorm_gemm", _record)
+
+    hidden_size, hc_mult, num_tokens = 128, 2, 4
+    x = torch.zeros(num_tokens, hidden_size * hc_mult)
+    fn = torch.zeros(hc_mult, hidden_size * hc_mult)
+    _hc_prenorm_gemm_outputs(
+        x, fn, hidden_size=hidden_size, hc_mult=hc_mult, use_tilelang_fallback=False
+    )
+    assert called.get("deep_gemm") is True
+
+def test_mhc_pre_broadcast_requests_tilelang_fallback(monkeypatch):
+    """Pin the call site, not just the helper.
+
+    ``mhc_pre_broadcast_tilelang`` must ask for the tilelang fallback: the
+    helper's own gate is ``is_deep_gemm_supported() or not
+    use_tilelang_fallback``, so passing ``False`` forces DeepGEMM even on a
+    host that has none. Stubbing both kernels keeps this a pure dispatch
+    check, which matters because every exercising mHC test skips on sm_110.
+    """
+    import torch
+
+    import vllm.model_executor.kernels.mhc.tilelang as tilelang
+    import vllm.model_executor.kernels.mhc.tilelang_kernels as tilelang_kernels
+
+    seen = {}
+
+    def _record_prenorm(x, fn, *, hidden_size, hc_mult, use_tilelang_fallback=True):
+        seen["use_tilelang_fallback"] = use_tilelang_fallback
+        num_tokens = x.shape[0]
+        return (
+            torch.zeros(1, num_tokens, hc_mult),
+            torch.zeros(1, num_tokens),
+        )
+
+    monkeypatch.setattr(tilelang, "_hc_prenorm_gemm_outputs", _record_prenorm)
+    monkeypatch.setattr(
+        tilelang_kernels, "_MHC_PRE_BIG_FUSE_TILELANG_KERNEL", lambda *a, **k: None
+    )
+
+    hidden_size, hc_mult = 8, 1
+    hc_mult3 = hc_mult * 2 + hc_mult * hc_mult
+    residual = torch.zeros(2, hidden_size, dtype=torch.bfloat16)
+    fn = torch.zeros(hc_mult3, hc_mult * hidden_size, dtype=torch.float32)
+    hc_scale = torch.zeros(3, dtype=torch.float32)
+    hc_base = torch.zeros(hc_mult3, dtype=torch.float32)
+    fn_broadcast = torch.zeros(hc_mult3, hidden_size, dtype=torch.float32)
+    norm_weight = torch.ones(hidden_size, dtype=torch.bfloat16)
+
+    out = tilelang.mhc_pre_broadcast_tilelang(
+        residual,
+        fn,
+        hc_scale,
+        hc_base,
+        1e-6,
+        1e-6,
+        1e-6,
+        1.0,
+        1,
+        norm_weight=norm_weight,
+        norm_eps=1e-6,
+        fn_broadcast=fn_broadcast,
+    )
+    assert len(out) == 4
+    assert seen.get("use_tilelang_fallback") is True, (
+        "mhc_pre_broadcast_tilelang must request the tilelang fallback or "
+        "it forces DeepGEMM on hosts without it"
+    )

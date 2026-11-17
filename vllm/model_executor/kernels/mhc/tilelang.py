@@ -747,7 +747,13 @@ def mhc_pre_broadcast_tilelang(
         fn_broadcast,
         hidden_size=hidden_size,
         hc_mult=hc_mult,
-        use_tilelang_fallback=False,
+        # DeepGEMM covers only Hopper/Blackwell, so on sm_110
+        # is_deep_gemm_supported() is False. Passing False here would
+        # short-circuit the helper's own gate (it computes
+        # `is_deep_gemm_supported() or not use_tilelang_fallback`) and force
+        # the DeepGEMM kernel, which raises "DeepGEMM backend is unavailable".
+        # Requesting the fallback lets the helper pick per-architecture.
+        use_tilelang_fallback=True,
     )
     _MHC_PRE_BIG_FUSE_TILELANG_KERNEL(
         gemm_out_mul,
