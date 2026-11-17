@@ -107,6 +107,7 @@ from ..common.engram import (
     NgramHashState,
     can_share_engram_tables,
     gather_engram_hashes,
+    map_engram_disk_tables,
 )
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
 from .ops.mhc import (
@@ -208,8 +209,32 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     Without an explicit backend: SM12 takes FlashInfer, SM100 takes mega
     attention where the topology allows it, and everything else keeps the
     FlashMLA path.
+
+    SM8x (Ampere) and SM110 (Thor/Blackwell) route to the portable Triton
+    sparse-MLA backend (``ampere/``), since the native FlashMLA/mega
+    kernels require SM90+/SM100.
     """
     backend = vllm_config.attention_config.backend
+    device_capability = current_platform.get_device_capability()
+
+    # SM8x (Ampere) and SM110 (Thor/Blackwell): use portable Triton sparse
+    # MLA. The FlashMLA mega/sparse kernels are SM90+/SM100 only.
+    if device_capability is not None and device_capability.major in [8, 11]:
+        if (
+            backend is not None
+            and backend != AttentionBackendEnum.TRITON_MLA_SPARSE_DSV41
+        ):
+            raise ValueError(
+                f"{backend.name} is not supported for DeepSeek V4.1 on "
+                f"SM{device_capability.major}x; use "
+                "TRITON_MLA_SPARSE_DSV41 (default for this arch)."
+            )
+        from vllm.models.deepseek_v41.ampere.ampere_sparse import (
+            DeepseekV41AmpereMLAAttention,
+        )
+
+        return DeepseekV41AmpereMLAAttention
+
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         if backend not in (
             None,
@@ -1758,10 +1783,8 @@ class DeepseekV41LLMForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-
-    def process_weights_after_loading(self) -> None:
-        self.model.finalize_mhc_broadcast_weights()
+        loaded_params = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        self.process_weights_after_loading()
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
             # Loading weights refills the file cache; release it before MADV_COLLAPSE.
@@ -1776,6 +1799,13 @@ class DeepseekV41LLMForCausalLM(
             ):
                 if layer.engram is not None:
                     layer.engram.embed_tokens.collapse_huge_pages()
+        map_engram_disk_tables(
+            islice(self.model.layers, self.model.start_layer, self.model.end_layer)
+        )
+        return loaded_params
+
+    def process_weights_after_loading(self) -> None:
+        self.model.finalize_mhc_broadcast_weights()
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
