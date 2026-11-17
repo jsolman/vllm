@@ -323,6 +323,16 @@ if TYPE_CHECKING:
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
+    # DeepSeek V4.1 on SM8x / SM110. Read by the DSv4.1 model, attention and
+    # tokenizer paths rather than by the generic env layer, so they are
+    # registered here to keep the platform's env validator from logging them
+    # as unknown.
+    VLLM_DSV41_FP4_ACT_QUANT: bool = False
+    VLLM_DSV41_CANONICAL_TOPK: bool = False
+    VLLM_DSV41_THINKING_MODE: str = ""
+    VLLM_REASONING_MAX_TEMPERATURE: str = ""
+    VLLM_SPARSE_DECODE_NUM_SPLITS: str = ""
+    DSV4_MHC_TORCH: bool = False
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -2267,6 +2277,40 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD": lambda: int(
         os.getenv("VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD", "1024")
     ),
+    # ================== DeepSeek V4.1 (SM8x / SM110) ==================
+    # These are read by the DSv4.1 model, attention, tokenizer and MHC paths
+    # rather than by the generic env layer, so they are registered here to
+    # keep the platform's env validator from logging them as unknown.
+    # The bool flags parse truthy STRINGS ("1", "true", "on"), not int():
+    # an unset or empty value must not raise.
+    # Reproduce the reference's FP8 activation quantisation for FP4-weight
+    # GEMMs (Marlin has no W4A8-FP8 path on SM110, so the live path is
+    # W4A16 and the activations would otherwise stay in BF16).
+    "VLLM_DSV41_FP4_ACT_QUANT": lambda: os.getenv(
+        "VLLM_DSV41_FP4_ACT_QUANT", "0"
+    ).strip().lower() in ("1", "true", "on"),
+    # Sort the decode top-k's selected positions ascending, so the sparse
+    # attention's reduction over them is reproducible.
+    "VLLM_DSV41_CANONICAL_TOPK": lambda: os.getenv(
+        "VLLM_DSV41_CANONICAL_TOPK", "0"
+    ).strip().lower() in ("1", "true", "on"),
+    # The thinking mode the DSv4.1 tokenizer and parser must agree on:
+    # "thinking" (the reference deployment's default) or "chat".
+    "VLLM_DSV41_THINKING_MODE": lambda: os.getenv("VLLM_DSV41_THINKING_MODE", ""),
+    # Cap on the reasoning temperature.
+    "VLLM_REASONING_MAX_TEMPERATURE": lambda: os.getenv(
+        "VLLM_REASONING_MAX_TEMPERATURE", ""
+    ),
+    # Force the sparse decode's split count.
+    "VLLM_SPARSE_DECODE_NUM_SPLITS": lambda: os.getenv(
+        "VLLM_SPARSE_DECODE_NUM_SPLITS", ""
+    ),
+    # Run the mHC post / fused post-pre stages through the pure-torch
+    # reference kernels instead of the TileLang ones.
+    "DSV4_MHC_TORCH": lambda: os.getenv("DSV4_MHC_TORCH", "0")
+    .strip()
+    .lower()
+    in ("1", "true", "on"),
     # Cohere2 MoE runs the MLP/MoE of its parallel blocks on a side CUDA stream,
     # overlapping it with attention, for batches of at most this many tokens.
     # Larger batches and piecewise CUDA graphs (prefill / mixed batches) run
