@@ -39,10 +39,15 @@ from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
     fp8_fp4_paged_mqa_logits,
     has_deep_gemm,
+    is_deep_gemm_supported,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
 from vllm.utils.import_utils import has_cutedsl
+from vllm.v1.attention.ops.mqa_logits_triton import (
+    fp8_mqa_logits_triton,
+    fp8_paged_mqa_logits_triton,
+)
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
     LayerNameType,
@@ -386,8 +391,15 @@ def sparse_attn_indexer_kpool(
             # expand each pool back to its kpool constituent tokens.
             select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
             if index_kpool > 1:
-                pool_topk = torch.empty(
-                    (num_rows, select_k), dtype=torch.int32, device=q_slice.device
+                # Initialize to the -1 sentinel: the top-k kernels are only
+                # guaranteed to fill exactly the selected entries; unwritten
+                # slots in an `torch.empty` destination would hold arbitrary
+                # positive values that the pool expansion below would treat as
+                # valid pool IDs and expand into out-of-range token indices
+                # (silent sparse-attention corruption).
+                pool_topk = torch.full(
+                    (num_rows, select_k), -1, dtype=torch.int32,
+                    device=q_slice.device,
                 )
                 topk_dst = pool_topk
             else:
@@ -419,32 +431,63 @@ def sparse_attn_indexer_kpool(
                 # One pass also for 0 rows: the merge is collective.
                 for sub in range(0, max(1, num_rows), dense_rows):
                     rows = slice(sub, min(sub + dense_rows, num_rows))
-                    q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
-                        q_slice_cast[rows],
-                        q_scale_slice[rows] if q_scale_slice is not None else None,
-                        prefill_weights[row_start + rows.start : row_start + rows.stop],
-                        logits_dtype,
-                    )
-                    # Compressed: row i starts at K position cu_seqlen_ks[i].
-                    row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
-                    logits = as_fp32_logits(
-                        fp8_fp4_mqa_logits(
-                            (q_slice_cast[rows], q_scale_rows),
+                    # Top-k window args differ per logits producer (upstream
+                    # conventions): DeepGEMM returns dense rows (valid
+                    # [0, ke-ks)) -> starts=0, ends=lengths. The Triton
+                    # fallback returns full-width rows (valid [ks, ke) in
+                    # index space) -> starts=ks, ends=ke.
+                    if is_deep_gemm_supported():
+                        q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
+                            q_slice_cast[rows],
+                            q_scale_slice[rows]
+                            if q_scale_slice is not None
+                            else None,
+                            prefill_weights[
+                                row_start + rows.start : row_start + rows.stop
+                            ],
+                            logits_dtype,
+                        )
+                        # Compressed: row i starts at K position cu_seqlen_ks[i].
+                        row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                        row_starts = torch.zeros_like(row_ends)
+                        logits = as_fp32_logits(
+                            fp8_fp4_mqa_logits(
+                                (q_slice_cast[rows], q_scale_rows),
+                                (k_quant_cast, k_scale_cast),
+                                chunk_weights,
+                                cu_seqlen_ks[rows],
+                                cu_seqlen_ke[rows],
+                                chunk.max_seqlen_k,
+                                logits_dtype=logits_dtype,
+                            ),
+                            row_ends,
+                        )
+                    else:
+                        # Triton fallback (DeepGEMM unavailable on this GPU,
+                        # e.g. SM110 Thor). kpool cache is plain fp8 e4m3 +
+                        # fp32 scale.
+                        assert not use_fp4_cache, (
+                            "kpool indexer: fp4 index cache needs DeepGEMM; "
+                            "the Triton fallback is fp8-only."
+                        )
+                        logits = fp8_mqa_logits_triton(
+                            q_slice_cast[rows],
                             (k_quant_cast, k_scale_cast),
-                            chunk_weights,
+                            prefill_weights[
+                                row_start + rows.start : row_start + rows.stop
+                            ],
                             cu_seqlen_ks[rows],
                             cu_seqlen_ke[rows],
-                            chunk.max_seqlen_k,
-                            logits_dtype=logits_dtype,
-                        ),
-                        row_ends,
-                    )
+                            clean_logits=False,
+                        )
+                        row_starts = cu_seqlen_ks[rows]
+                        row_ends = cu_seqlen_ke[rows]
                     if logits.shape[1] == 0:
                         topk_dst[rows].fill_(-1)
                     else:
                         torch.ops._C.top_k_per_row_prefill(
                             logits,
-                            torch.zeros_like(row_ends),
+                            row_starts,
                             row_ends,
                             topk_dst[rows],
                             logits.shape[0],
@@ -658,34 +701,65 @@ def sparse_attn_indexer_kpool(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
-        padded_q_scale, decode_weights = mqa_logits_mx_inputs(
-            padded_q_quant_cast,
-            padded_q_scale,
-            padded_weights[:num_padded_tokens],
-            logits_dtype,
-        )
-        # SM100 decode is varlen: one row and context length per token.
-        logits = as_fp32_logits(
-            fp8_fp4_paged_mqa_logits(
-                (padded_q_quant_cast, padded_q_scale),
+        if is_deep_gemm_supported():
+            padded_q_scale, decode_weights = mqa_logits_mx_inputs(
+                padded_q_quant_cast,
+                padded_q_scale,
+                padded_weights[:num_padded_tokens],
+                logits_dtype,
+            )
+            # SM100 decode is varlen: one row and context length per token.
+            logits = as_fp32_logits(
+                fp8_fp4_paged_mqa_logits(
+                    (padded_q_quant_cast, padded_q_scale),
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    max_model_len=max_pool_len,
+                    logits_dtype=logits_dtype,
+                    indices=decode_metadata.indices,
+                ),
+                seq_lens.view(-1),
+            )
+        else:
+            # Triton fallback (DeepGEMM unavailable on this GPU, e.g. SM110
+            # Thor). No schedule_metadata: that is DeepGEMM's persistent-
+            # kernel scheduling, which the Triton paged kernel does not use.
+            # block_table is already pool-granular (the indexer metadata
+            # builder divides it by index_kpool).
+            assert not use_fp4_cache, (
+                "kpool indexer: fp4 index cache needs DeepGEMM; the Triton "
+                "fallback is fp8-only."
+            )
+            triton_ctx_lens = (
+                seq_lens[:, -1] if seq_lens.dim() == 2 else seq_lens
+            ).to(torch.int32)
+            logits = fp8_paged_mqa_logits_triton(
+                padded_q_quant_cast.reshape(
+                    -1,
+                    1,
+                    padded_q_quant_cast.shape[-2],
+                    padded_q_quant_cast.shape[-1],
+                ),
                 kv_cache,
-                decode_weights,
-                seq_lens,
+                padded_weights[:num_padded_tokens],
+                triton_ctx_lens,
                 decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len=max_pool_len,
-                logits_dtype=logits_dtype,
-                indices=decode_metadata.indices,
-            ),
-            seq_lens.view(-1),
-        )
+                max_pool_len,
+                clean_logits=False,
+            )
         num_rows = logits.shape[0]
         # kpool: logits are pool-granular -> select topk_tokens//kpool pools,
         # then expand each pool back to its kpool tokens.
         select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
         if index_kpool > 1:
-            pool_topk = torch.empty(
-                (num_rows, select_k), dtype=torch.int32, device=logits.device
+            # Same -1 sentinel rationale as the prefill path: unwritten top-k
+            # slots must not carry arbitrary positive garbage into the pool
+            # expansion.
+            pool_topk = torch.full(
+                (num_rows, select_k), -1, dtype=torch.int32, device=logits.device
             )
             topk_dst = pool_topk
         else:
@@ -787,9 +861,26 @@ class SparseAttnIndexerKpool(CustomOp):
         self.topk_indices_buffer = topk_indices_buffer
         self.skip_k_cache_insert = skip_k_cache_insert
         self.use_fp4_cache = use_fp4_cache
+        # DeepGEMM's MQA-logits kernels are Hopper/Blackwell-only; on GPUs it
+        # does not support (e.g. SM110 Thor) the fp8 Triton MQA-logits path is
+        # the drop-in fallback (the kpool cache is plain fp8 e4m3 + fp32
+        # scales, never fp4, so the Triton kernels are equivalent). Only
+        # hard-require deep_gemm where the platform would actually use it.
         if current_platform.is_cuda() and not has_deep_gemm():
-            raise RuntimeError(
-                "Sparse Attention Indexer CUDA op requires DeepGEMM to be installed."
+            if is_deep_gemm_supported():
+                raise RuntimeError(
+                    "Sparse Attention Indexer CUDA op requires DeepGEMM to be "
+                    "installed."
+                )
+            if use_fp4_cache:
+                raise RuntimeError(
+                    "kpool indexer: use_fp4_cache requires DeepGEMM (SM90+). "
+                    "This GPU falls back to the fp8 Triton MQA-logits path."
+                )
+            logger.warning_once(
+                "DeepGEMM unavailable on %s: kpool indexer using the Triton "
+                "MQA-logits fallback.",
+                current_platform.get_device_name(),
             )
         _cfg = get_current_vllm_config_or_none()
         self.topk_backend = (

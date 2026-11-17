@@ -9,6 +9,7 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
@@ -792,6 +793,7 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
 
+@support_torch_compile
 class Glm5NextModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

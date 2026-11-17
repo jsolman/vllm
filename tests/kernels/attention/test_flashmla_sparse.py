@@ -4,6 +4,15 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("major,minor", [(8, 0), (8, 6), (8, 9), (9, 0), (10, 0)])
+def test_deepseek_v4_sparse_mla_supports_cuda_architectures(major: int, minor: int):
+    from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
+    from vllm.platforms.interface import DeviceCapability
+
+    assert DeepseekV4SparseMLABackend.supports_compute_capability(
+        DeviceCapability(major, minor)
+    )
+
 @pytest.mark.parametrize("sm120", [False, True])
 def test_deepseek_v4_c128a_adaptive_width_has_capture_stable_stride(
     monkeypatch: pytest.MonkeyPatch,
