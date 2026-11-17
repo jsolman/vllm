@@ -389,6 +389,15 @@ class DeepseekV32Model(torch.nn.Module):
             # MTP / nextn layers are loaded by the MTP model, not here.
             if get_spec_layer_idx_from_weight_name(self.config, name) is not None:
                 continue
+            # nvfp4_aqlm_hybrid checkpoints keep expert quant tensors
+            # (w13_codes, hyb_kind, nvfp4_*, ...) on the RoutedExperts
+            # submodule while checkpoint names are bare ".mlp.experts.<p>";
+            # deepseek_v2.py applies the same remap in its load_weights.
+            if any(
+                f".mlp.experts.{p}" in name
+                for p in ("w13_", "w2_", "w2m_", "w2c_", "nvfp4_", "hyb_")
+            ):
+                name = name.replace(".mlp.experts.", ".mlp.experts.routed_experts.")
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:

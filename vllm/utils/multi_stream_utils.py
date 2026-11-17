@@ -138,4 +138,14 @@ def execute_in_parallel(
     for ev in pending:
         ev.wait()
 
+    # Aux results were allocated on their aux stream but are consumed - and
+    # later freed - on the default stream. Without recording stream ownership
+    # the caching allocator may hand the memory to a new tensor while a queued
+    # aux kernel still writes it, silently corrupting results (seen on Tegra
+    # unified-memory systems).
+    current = torch.cuda.current_stream()
+    for res in aux_results:
+        if isinstance(res, torch.Tensor) and res.is_cuda:
+            res.record_stream(current)
+
     return default_result, aux_results
