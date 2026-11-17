@@ -948,12 +948,16 @@ def _supports_native_decode(next_n: int) -> bool:
     instead of flattening to one single-token row per query, which re-reads
     the KV tile once per row.
     """
-    if not (current_platform.is_cuda() and has_deep_gemm()):
-        # Without DeepGEMM the consumers are the Triton fallback kernels,
-        # which are implemented over flattened per-token rows (1-D context
-        # lens); a native 2-D [B, next_n] layout cannot feed them. keep
-        # next_n==1 native only.
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(
+        110
+    ):
+        # SM110 (Thor) has no usable DeepGEMM, so its consumers are the Triton
+        # fallback kernels. Those operate on flattened per-token rows (1-D
+        # context lengths), which a native 2-D [B, next_n] layout cannot feed.
+        # Every other architecture keeps upstream's gate below.
         return next_n == 1
+    if not (current_platform.is_cuda() and has_deep_gemm()):
+        return next_n in (1, 2)
     if current_platform.is_device_capability_family(100):
         return True
     if current_platform.is_device_capability_family(90):

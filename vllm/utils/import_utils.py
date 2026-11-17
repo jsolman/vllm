@@ -665,12 +665,24 @@ def has_fbgemm_gpu() -> bool:
     return _has_module("fbgemm_gpu")
 
 
+@cache
 def has_cutedsl() -> bool:
-    """Whether the optional `cutelass` package is available."""
-    # CuTeDSL NVVM compilation ICEs on sm_110 (AGX Thor).  Disable all
-    # CuTeDSL code paths so we never attempt the failing compilation;
-    # callers fall back to torch.topk / eager implementations instead.
-    return False
+    """Whether the optional `cutlass` package is available.
+
+    Disabled on sm_110 (Tegra Thor) only: CuTeDSL's NVVM compilation faults
+    there, so every CuTeDSL code path would attempt a compilation that
+    cannot succeed. Callers fall back to torch.topk / eager kernels.
+    """
+    if not _has_module("cutlass"):
+        return False
+    try:
+        import torch
+
+        major, minor = torch.cuda.get_device_capability()
+    except Exception:
+        # No CUDA context yet: keep upstream behaviour rather than guessing.
+        return True
+    return major * 10 + minor != 110
 
 
 def has_humming() -> bool:
