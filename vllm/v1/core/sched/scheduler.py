@@ -2392,42 +2392,104 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
             )
-            if scheduled_spec_token_ids and (
-                generated_token_ids or self.num_sampled_tokens_per_step == 0
+            # Account any materialized or rejected output slots for this
+            # speculative step. Empty output rows previously leaked both
+            # num_computed_tokens and num_output_placeholders: the slots were
+            # reserved at schedule time and nothing drained them. A frame still
+            # pending discard is skipped - its pre-reset rejection count would
+            # underflow the counters.
+            if (
+                scheduled_spec_token_ids
+                and not output_is_stale
+                and not request.drop_stale_output
             ):
                 num_draft_tokens = len(scheduled_spec_token_ids)
                 num_sampled = self.num_sampled_tokens_per_step
-                num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-                num_rejected = num_draft_tokens - num_accepted
-                # Rejections roll back num_computed_tokens (and, under async
-                # scheduling, num_output_placeholders, which covers the spec
-                # tokens). A stale rejection count predates the preemption
-                # rollback and must not apply.
-                if not output_is_stale:
-                    if request.num_computed_tokens > 0:
-                        request.num_computed_tokens -= num_rejected
-                    if request.num_output_placeholders > 0:
-                        request.num_output_placeholders -= num_rejected
-                spec_decoding_stats = self.make_spec_decoding_stats(
-                    spec_decoding_stats,
-                    num_draft_tokens=num_draft_tokens,
-                    num_accepted_tokens=num_accepted,
-                    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
-                    request_id=req_id,
+                num_materialized = len(generated_token_ids)
+                num_accepted = min(
+                    max(num_materialized - num_sampled, 0), num_draft_tokens
                 )
-                if request.spec_decode_metrics is not None:
-                    # Exclude grammar-invalidated drafts from the proposed
-                    # count, mirroring make_spec_decoding_stats; the accepted
-                    # bucket (j) is unaffected.
-                    adj_draft_tokens = num_draft_tokens
-                    if scheduler_output.num_invalid_spec_tokens:
-                        adj_draft_tokens -= (
-                            scheduler_output.num_invalid_spec_tokens.get(req_id, 0)
+                num_scheduled_output_slots = min(
+                    num_sampled + num_draft_tokens,
+                    num_scheduled_tokens.get(req_id, num_sampled + num_draft_tokens),
+                )
+                num_unmaterialized = max(
+                    num_scheduled_output_slots - num_materialized, 0
+                )
+                # num_computed_tokens counts tokens processed this step; slots
+                # that never materialized must be given back.
+                if request.num_computed_tokens > 0:
+                    request.num_computed_tokens -= min(
+                        num_unmaterialized, request.num_computed_tokens
+                    )
+                # Under async scheduling num_output_placeholders also covers
+                # the scheduled sampled/spec slots, so refund them alike.
+                if request.num_output_placeholders > 0:
+                    request.num_output_placeholders -= min(
+                        num_unmaterialized, request.num_output_placeholders
+                    )
+                # Metrics describe drafts that were actually proposed, so
+                # they stay gated on a non-empty row: an empty output row has
+                # no acceptance information to report.
+                if generated_token_ids or self.num_sampled_tokens_per_step == 0:
+                    spec_decoding_stats = self.make_spec_decoding_stats(
+                        spec_decoding_stats,
+                        num_draft_tokens=num_draft_tokens,
+                        num_accepted_tokens=num_accepted,
+                        num_invalid_spec_tokens=(
+                            scheduler_output.num_invalid_spec_tokens
+                        ),
+                        request_id=req_id,
+                    )
+                    if request.spec_decode_metrics is not None:
+                        # Exclude grammar-invalidated drafts from the proposed
+                        # count, mirroring make_spec_decoding_stats; the
+                        # accepted bucket (j) is unaffected.
+                        adj_draft_tokens = num_draft_tokens
+                        if scheduler_output.num_invalid_spec_tokens:
+                            adj_draft_tokens -= (
+                                scheduler_output.num_invalid_spec_tokens.get(
+                                    req_id, 0
+                                )
+                            )
+                        request.spec_decode_metrics.observe(
+                            num_draft_tokens=adj_draft_tokens,
+                            num_accepted=num_accepted,
+                            detailed=self.spec_decode_metrics_level == "detailed",
                         )
-                    request.spec_decode_metrics.observe(
-                        num_draft_tokens=adj_draft_tokens,
-                        num_accepted=num_accepted,
-                        detailed=self.spec_decode_metrics_level == "detailed",
+
+            # Non-spec empty output row: the sampled slot reserved at schedule
+            # time never materializes and nothing else drains it (the spec path
+            # above covers only spec rows). Refund it so
+            # num_output_placeholders does not leak one slot per occurrence,
+            # which inflates num_new_tokens and keeps is_prefill_chunk set past
+            # the real prefill.
+            elif (
+                not scheduled_spec_token_ids
+                and not generated_token_ids
+                and not output_is_stale
+                and not request.drop_stale_output
+            ):
+                refund = min(
+                    self.num_sampled_tokens_per_step,
+                    num_tokens_scheduled,
+                    request.num_output_placeholders,
+                )
+                if refund > 0:
+                    logger.warning(
+                        "Empty output row: refunding %d output placeholder(s) "
+                        "for request %s (num_computed_tokens=%d, "
+                        "num_output_placeholders=%d).",
+                        refund,
+                        req_id,
+                        request.num_computed_tokens,
+                        request.num_output_placeholders,
+                    )
+                    request.num_output_placeholders -= refund
+                    # The refunded slot was counted in num_computed_tokens when
+                    # scheduled; roll it back or the next schedule under-counts.
+                    request.num_computed_tokens = max(
+                        request.num_computed_tokens - refund, 0
                     )
 
             # Free encoder inputs only after the step has actually executed.
@@ -2880,6 +2942,11 @@ class Scheduler(SchedulerInterface):
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
     ) -> tuple[list[int], bool]:
         num_new_tokens = len(new_token_ids)
+        # Was the request ALREADY finished before this row? If so this row is a
+        # double delivery of an already-accounted frame and its placeholders
+        # must not be drained again. A finish happening IN this row (stop trim)
+        # resolves its own placeholders via the drain below.
+        was_finished_before = request.is_finished()
         # Append generated tokens and check for stop. Note that if
         # a request is still being prefilled, we expect the model runner
         # to return empty token ids for the request.
@@ -2898,10 +2965,36 @@ class Scheduler(SchedulerInterface):
                 del new_token_ids[num_new:]  # Trim new tokens if needed.
                 break
 
-        if not is_stale and request.num_output_placeholders > 0:
-            # Resolve all returned tokens, including those trimmed at a stop.
-            request.num_output_placeholders -= num_new_tokens
-            assert request.num_output_placeholders >= 0
+        # A finished request (e.g. FINISHED_LENGTH_CAPPED hit mid-step) can
+        # still receive an in-flight async output row scheduled before the
+        # finish was detected. Its placeholders were already consumed by the
+        # finish-time accounting, so draining again corrupts num_computed /
+        # num_output_placeholders, which shifts the cache-block offset and
+        # poisons prefix-cache blocks. Skip the drain for finished requests and
+        # clamp defensively: a negative balance must never crash the engine.
+        if not is_stale and not was_finished_before:
+            remaining = request.num_output_placeholders
+            # drain the pre-trim count: new_token_ids was truncated in place by
+            # the stop trim above, and the reserved slots match what was
+            # scheduled, not what survived the trim.
+            drain = num_new_tokens
+            if drain > remaining:
+                logger.warning(
+                    "Spec placeholder underflow probe: request %s would drain "
+                    "%d placeholder(s) but only %d remain "
+                    "(num_computed_tokens=%d, status=%s, output_token_ids=%d). "
+                    "Clamping to %d; this delivery is double-accounted - "
+                    "investigate spec-reject/stop-trim interaction.",
+                    request.request_id,
+                    drain,
+                    remaining,
+                    request.num_computed_tokens,
+                    request.status,
+                    len(request._output_token_ids),
+                    remaining,
+                )
+                drain = remaining
+            request.num_output_placeholders -= drain
         return new_token_ids, stopped
 
     def _get_encoder_input_updates(
