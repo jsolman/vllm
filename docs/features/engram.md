@@ -126,6 +126,8 @@ vllm serve <qwen4exp-checkpoint> --engram-config '{"disk_offload": true}'
 ```
 
 It applies only to Qwen4Exp on CUDA and takes precedence over `cpu_offload`.
+DeepSeek V4.1 has its own disk-offload implementation for the Engram tables,
+described below.
 
 Rows are read with `preadv` and copied to fixed device buffers before the
 forward, so CUDA graphs replay unchanged. They stay in the checkpoint format
@@ -147,6 +149,31 @@ Costs and limits:
   `instanttensor`, or `--safetensors-load-strategy eager`);
   `--load-format dummy` serves zeros.
 
+## Disk offload (DeepSeek V4.1)
+
+When the tables fit in neither GPU nor host memory (for example on an APU,
+where both are the same RAM), `disk_offload` reads them from the checkpoint
+files instead. Each rank memory-maps only its own rows, and each step copies
+the rows it needs to the GPU through the OS page cache. Frequent rows stay
+cached; the rest come from storage, so a local NVMe drive is recommended.
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+  --engram-config '{"disk_offload": true}' --enforce-eager
+```
+
+Limits:
+
+- Replaces `cpu_offload`; cannot be combined with `dp_shared_memory`,
+  `use_thp`, or `embedding_across_dp`.
+- The checkpoint must stay on local disk (a directory or a complete Hugging
+  Face cache snapshot).
+- The lookup runs on the host, so it cannot be captured in a CUDA graph. Use
+  `--enforce-eager`, or `VLLM_USE_BREAKABLE_CUDAGRAPH=1` with
+  `-cc.cudagraph_mode=PIECEWISE`; other graph modes are rejected at startup.
+- Weight reload and elastic EP are unsupported.
+
+
 ## Data-parallel topologies (DeepSeek V4.1)
 
 By default (`embedding_across_dp: false`), each DP replica keeps its own
@@ -166,8 +193,9 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
 ```
 
 `embedding_across_dp` is not supported with elastic expert parallelism yet.
-Qwen4Exp PLE tables use ETP sharding by default. On NVIDIA they can also use
-the cross-engine Engram pool described below.
+Qwen4Exp PLE tables are ETP-sharded instead, honor `cpu_offload` and
+`disk_offload`, and on NVIDIA can also use the cross-engine Engram pool
+described below.
 
 ## Sharing host tables across DP replicas
 
@@ -276,3 +304,6 @@ engine means restarting the group.
   unsupported with elastic expert parallelism.
 - MXFP4 tables use BF16 row exchange when DP-sharded; the batched FP8
   exchange optimization is disabled for these tables.
+- `disk_offload` supports DeepSeek V4.1 only, needs `--enforce-eager` or
+  piecewise breakable CUDA graphs, and is unsupported with elastic expert
+  parallelism.
