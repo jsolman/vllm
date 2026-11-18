@@ -89,6 +89,10 @@ __device__ void exact_topk_rescan(const InT* __restrict__ scores,
     uint32_t output_counter;
     uint32_t candidate_count;
     uint32_t pivot_count;
+    // Two running counters for the index-ordered selection sweep
+    // (definite count, tie count). They must not alias output_counter or
+    // candidate_count: the sweep resets and updates them itself.
+    uint32_t sweep_counters[2];
   };
   static_assert(FinalCandidateCapacity == 0 ||
                 sizeof(ExactSmem) <= kExactCandidateOffset);
@@ -205,7 +209,7 @@ __device__ void exact_topk_rescan(const InT* __restrict__ scores,
     constexpr uint32_t kFinalPrefixMask = Radix::prefix_mask(Radix::kRounds - 1);
     const uint32_t pivot_prefix = pivot & kFinalPrefixMask;
     select_index_ordered<BlockSize>(
-        length, TopK - equal_count, equal_count, output, &smem->output_counter,
+        length, TopK - equal_count, equal_count, output, smem->sweep_counters,
         smem->warp_sum,
         [&](uint32_t idx) {
           const uint32_t ordered = convert_to_uint32_v2(to_float(scores[idx]));
@@ -226,7 +230,7 @@ __device__ void exact_topk_rescan(const InT* __restrict__ scores,
     // position in ascending index order and breaks exact ties by the lowest
     // index, matching torch.topk.
     select_index_ordered<BlockSize>(
-        length, TopK - equal_count, equal_count, output, &smem->output_counter,
+        length, TopK - equal_count, equal_count, output, smem->sweep_counters,
         smem->warp_sum,
         [&](uint32_t idx) {
           return convert_to_uint32_v2(to_float(scores[idx])) > pivot;

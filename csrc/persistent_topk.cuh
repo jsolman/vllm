@@ -208,35 +208,56 @@ __device__ __noinline__ overflow::MediumResume histogram_medium_topk(
   __syncthreads();
   remaining_k -= count_above;
 
-  auto compute_cumulative_sum = [&]() {
+  // Scratch: the buffered-index array is unused now, so it doubles as the
+  // refinement's workspace and the selection sweep's counters.
+  //   [0, RADIX)              refine_hist  (sub-bin counts)
+  //   [RADIX, 2*RADIX)        suffix scan half 1
+  //   [2*RADIX, 3*RADIX)      suffix scan half 2
+  //   [3*RADIX, 3*RADIX+257)  suffix counts (out)
+  //   [4*RADIX+257, ...)      sweep counters (2) + warp sums (BlockSize/32)
+  int* refine_hist = reinterpret_cast<int*>(buffered_indices);
+  int* refine_scratch = refine_hist + 3 * RADIX;
+  uint32_t* sweep_counters =
+      reinterpret_cast<uint32_t*>(refine_hist + 4 * RADIX + 260);
+  uint32_t* sweep_warp_sums = sweep_counters + 2;
+
+  // Suffix sum over the refinement sub-bin histogram: the counts land in
+  // refine_scratch[t] = number of candidates with sub-bin >= t. The scan
+  // ping-pongs between two RADIX-sized halves of the scratch; after 8
+  // passes the suffix counts are in half 0.
+  auto compute_suffix_sum = [&]() {
+    // The counts start in refine_hist[0, RADIX); the scan ping-pongs
+    // between the two halves at [RADIX, 3*RADIX) and the result is copied
+    // to refine_scratch.
+    int* h = refine_hist + RADIX;
+    int* out = refine_scratch;
+    if (thread_id < RADIX) {
+      h[thread_id] = refine_hist[thread_id];
+    }
+    __syncthreads();
 #pragma unroll 8
-    for (int i = 0; i < 8; ++i) {
-      if (__builtin_expect(thread_id < RADIX, 1)) {
-        const int stride = 1 << i;
-        const int src_buffer = i & 1;
-        const int dst_buffer = src_buffer ^ 1;
-        int value = shared_histogram[src_buffer][thread_id];
-        if (thread_id < RADIX - stride) {
-          value += shared_histogram[src_buffer][thread_id + stride];
+    for (int s = 0; s < 8; ++s) {
+      const int stride = 1 << s;
+      const int src = s & 1;
+      const int dst = src ^ 1;
+      if (thread_id < RADIX) {
+        int v = h[src * RADIX + thread_id];
+        if (thread_id + stride < RADIX) {
+          v += h[src * RADIX + thread_id + stride];
         }
-        shared_histogram[dst_buffer][thread_id] = value;
+        h[dst * RADIX + thread_id] = v;
       }
       __syncthreads();
     }
-  };
-
-  if (remaining_k == 0) {
-    topk_histogram_4096::scan_scores<kThreadsPerBlock, VecSize>(
-        logits, seq_len, [&](uint32_t idx, float score) {
-          const int bin = convert_to_uint32_v2(score) >> 21;
-          if (bin > threshold_bin) {
-            const int output_pos = atomicAdd(&shared_output_count, 1);
-            output_indices[output_pos] = idx;
-          }
-        });
+    // After 8 ping-pong passes the suffix counts are in half 0.
+    if (thread_id < RADIX) {
+      out[thread_id] = h[thread_id];
+    }
+    if (thread_id == RADIX) {
+      out[RADIX] = 0;
+    }
     __syncthreads();
-    return {};
-  }
+  };
 
   if (__builtin_expect(threshold_bin_count > MAX_BUFFERED_ITEMS, 0)) {
     return {.needed = true,
@@ -244,100 +265,104 @@ __device__ __noinline__ overflow::MediumResume histogram_medium_topk(
             .remaining = static_cast<uint32_t>(remaining_k)};
   }
 
-  if (thread_id < RADIX + 1) {
-    shared_histogram[0][thread_id] = 0;
+  // ---- Deterministic buffer-free refinement + selection (see #50576) ----
+  //
+  // The historical version refined the threshold coarse bin from a
+  // MAX_BUFFERED_ITEMS-capped candidate buffer (silently dropping candidates
+  // beyond the cap - with large tie masses, e.g. relu'd logits, that overflow
+  // is the common case) and scattered the selected indices into the output
+  // with first-come-first-served atomicAdds. Both the output ORDER (always)
+  // and the selected SET (whenever exact-value ties straddled the k boundary)
+  // therefore depended on warp scheduling.
+  //
+  // Replaced with: a buffer-free radix refinement over full-row rescans (the
+  // ordered key is narrowed 8 bits at a time and a prefix pattern selects
+  // the candidates, exactly like sampler.cu's topKPerRowJob) followed by one
+  // index-ordered selection sweep whose per-iteration block prefix scans give
+  // every selected element a stable slot.
+  //
+  // The refinement always resolves the exact 32-bit pivot key, so the tie
+  // set is exact and the tie-break is by lowest index - the
+  // (value desc, index asc) contract torch.topk applies.
+  //
+  if (remaining_k == 0) {
+    // Every one of the TopK elements is strictly above the threshold coarse
+    // bin; there are no ties to break.
+    topk_histogram_4096::select_index_ordered<kThreadsPerBlock>(
+        seq_len, static_cast<uint32_t>(TopK), 0, output_indices,
+        sweep_counters, sweep_warp_sums,
+        [&](uint32_t idx) {
+          return (convert_to_uint32_v2(topk_histogram_4096::to_float(logits[idx])) >> 21) >
+                 static_cast<uint32_t>(threshold_bin);
+        },
+        [&](uint32_t) { return false; });
+    return {};
   }
-  __syncthreads();
 
-  topk_histogram_4096::scan_scores<kThreadsPerBlock, VecSize>(
-      logits, seq_len, [&](uint32_t idx, float score) {
-        const uint32_t ordered = convert_to_uint32_v2(score);
-        const int bin = ordered >> 21;
-        if (bin > threshold_bin) {
-          const int output_pos = atomicAdd(&shared_output_count, 1);
-          output_indices[output_pos] = idx;
-        } else if (bin == threshold_bin) {
-          const int buffer_pos = atomicAdd(&shared_buffered_count[0], 1);
-          if (__builtin_expect(buffer_pos < MAX_BUFFERED_ITEMS, 1)) {
-            buffered_indices[0][buffer_pos] = idx;
-            const int next_bin = (ordered >> 16) & 0xFF;
-            atomicAdd(&shared_histogram[0][next_bin], 1);
-          }
-        }
-      });
-  __syncthreads();
+  // The ordered key is narrowed 8 bits at a time. The coarse bin already
+  // fixed bits 21..31, so the first pass refines bits 16..23 (its top three
+  // bits overlap the coarse bin and are consistent with it by construction).
+  uint32_t prefix = static_cast<uint32_t>(threshold_bin) << 21;
+  uint32_t prefix_mask = 0xFFE00000u;
 
-#pragma unroll 3
+#pragma unroll 1
   for (int pass = 0; pass < 3; ++pass) {
-    const int src_buffer = pass % 2;
-    const int dst_buffer = src_buffer ^ 1;
-    const int raw_buffered = shared_buffered_count[src_buffer];
-    const int num_buffered =
-        (raw_buffered < MAX_BUFFERED_ITEMS) ? raw_buffered : MAX_BUFFERED_ITEMS;
-
-    compute_cumulative_sum();
-
-    if (thread_id < RADIX && shared_histogram[0][thread_id] > remaining_k &&
-        shared_histogram[0][thread_id + 1] <= remaining_k) {
-      shared_threshold_bin = thread_id;
-      shared_buffered_count[dst_buffer] = 0;
-      shared_final_k = remaining_k - shared_histogram[0][thread_id + 1];
-    }
-    __syncthreads();
-
-    const int threshold_bin = shared_threshold_bin;
-    remaining_k -= shared_histogram[0][threshold_bin + 1];
     const int bit_offset = 16 - pass * 8;
-
-    if (remaining_k == 0) {
-      for (int i = thread_id; i < num_buffered; i += kThreadsPerBlock) {
-        const int idx = buffered_indices[src_buffer][i];
-        const uint32_t fp32_bits =
-            convert_to_uint32_v2(topk_histogram_4096::to_float(logits[idx]));
-        const int bin = (fp32_bits >> bit_offset) & 0xFF;
-        if (bin > threshold_bin) {
-          const int output_pos = atomicAdd(&shared_output_count, 1);
-          output_indices[output_pos] = idx;
-        }
-      }
-      __syncthreads();
-      break;
-    }
-
     __syncthreads();
-    if (thread_id < RADIX + 1) {
-      shared_histogram[0][thread_id] = 0;
+    if (thread_id < RADIX) {
+      refine_hist[thread_id] = 0;
     }
     __syncthreads();
 
-    for (int i = thread_id; i < num_buffered; i += kThreadsPerBlock) {
-      const int idx = buffered_indices[src_buffer][i];
-      const float logit_value = topk_histogram_4096::to_float(logits[idx]);
-      const uint32_t fp32_bits = convert_to_uint32_v2(logit_value);
-      const int bin = (fp32_bits >> bit_offset) & 0xFF;
-      if (bin > threshold_bin) {
-        const int output_pos = atomicAdd(&shared_output_count, 1);
-        output_indices[output_pos] = idx;
-      } else if (bin == threshold_bin) {
-        if (pass == 2) {
-          const int slot = atomicAdd(&shared_final_k, -1);
-          if (slot > 0) {
-            output_indices[TopK - slot] = idx;
-          }
-        } else {
-          const int buffer_pos =
-              atomicAdd(&shared_buffered_count[dst_buffer], 1);
-          if (__builtin_expect(buffer_pos < MAX_BUFFERED_ITEMS, 1)) {
-            buffered_indices[dst_buffer][buffer_pos] = idx;
-            const int next_bit_offset = bit_offset - 8;
-            const int next_bin = (fp32_bits >> next_bit_offset) & 0xFF;
-            atomicAdd(&shared_histogram[0][next_bin], 1);
-          }
-        }
-      }
+    for (int idx = thread_id; idx < seq_len; idx += kThreadsPerBlock) {
+      const uint32_t key = convert_to_uint32_v2(topk_histogram_4096::to_float(logits[idx]));
+      if ((key & prefix_mask) != prefix) continue;
+      atomicAdd(&refine_hist[(key >> bit_offset) & 0xFF], 1);
     }
+    __syncthreads();
+
+    // refine_scratch[t] becomes the number of candidates with sub-bin >= t.
+    compute_suffix_sum();
+
+    // The sub-bin that holds the k-th largest candidate: the largest t with
+    // count(>= t) >= remaining_k. Its count(> t) is below remaining_k, so
+    // the pivot lives in sub-bin t and the rest is needed from there.
+    if (thread_id == 0) {
+      shared_final_k = 0;
+    }
+    __syncthreads();
+    if (thread_id < RADIX && refine_scratch[thread_id] >= remaining_k) {
+      atomicMax(&shared_final_k, thread_id);
+    }
+    __syncthreads();
+
+    const int sub_bin = shared_final_k;
+    const int above = refine_scratch[sub_bin + 1];
+    if (thread_id == 0) {
+      shared_final_k = remaining_k - above;
+    }
+    __syncthreads();
+    remaining_k = shared_final_k;
+    prefix |= static_cast<uint32_t>(sub_bin) << bit_offset;
+    prefix_mask |= 0xFFu << bit_offset;
     __syncthreads();
   }
+
+  // `prefix` is now the exact 32-bit pivot key and `remaining_k` the number
+  // of elements equal to it that the top-k still needs.
+  const uint32_t pivot = prefix;
+  const uint32_t tie_slots = static_cast<uint32_t>(remaining_k);
+  const uint32_t num_definite = static_cast<uint32_t>(TopK) - tie_slots;
+
+  topk_histogram_4096::select_index_ordered<kThreadsPerBlock>(
+      seq_len, num_definite, tie_slots, output_indices, sweep_counters,
+      sweep_warp_sums,
+      [&](uint32_t idx) {
+        return convert_to_uint32_v2(topk_histogram_4096::to_float(logits[idx])) > pivot;
+      },
+      [&](uint32_t idx) {
+        return convert_to_uint32_v2(topk_histogram_4096::to_float(logits[idx])) == pivot;
+      });
   return {};
 }
 
@@ -757,7 +782,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2)
           topk_histogram_4096::exact_topk_rescan_cold<TopK, kThreadsPerBlock,
                                                       VEC_SIZE>(
               row_input, row_output, seq_len, smem_raw);
-        } else if (const auto resume = histogram_medium_topk<TopK, VEC_SIZE>(
+        } else if (const auto resume = histogram_medium_topk<TopK, VEC_SIZE, InT>(
                        row_input, row_output, seq_len);
                    __builtin_expect(resume.needed, 0)) {
           overflow::recover_medium<TopK, kThreadsPerBlock, VEC_SIZE>(
