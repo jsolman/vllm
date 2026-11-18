@@ -1925,9 +1925,18 @@ class Engram(nn.Module):
         rows = self.staged_rows[: hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         if self._prefetch_stream is None:
-            self.embed_tokens.lookup(hash_ids, rows)
+            self._lookup_from_disk(hash_ids, rows)
         else:
             self._start_prefetch(hash_ids, rows)
+
+    def _lookup_from_disk(self, hash_ids: torch.Tensor, rows: torch.Tensor) -> None:
+        """Look up rows, reading the table from the checkpoint files.
+
+        A host read cannot be captured, so under breakable capture this
+        replays eagerly into the same staging rows. The table may also live in
+        host memory, in which case this is the ordinary lookup.
+        """
+        self.embed_tokens.lookup(hash_ids, rows)
 
     @eager_break_during_capture
     def _start_prefetch(self, hash_ids: torch.Tensor, rows: torch.Tensor) -> None:

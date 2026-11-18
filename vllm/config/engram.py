@@ -98,12 +98,22 @@ class EngramConfig:
         if self.disk_offload:
             from vllm.platforms import current_platform
 
-            if (
-                field not in ("ple_layer_ids", "engram_layer_ids")
-                or not current_platform.is_cuda()
-            ):
+            if not current_platform.is_cuda():
+                raise ValueError("disk_offload requires a CUDA GPU")
+            # Two disk-offload implementations exist: Qwen4Exp's PLE tables
+            # (upstream) and DeepSeek V4.1's Engram tables (ours). Each has
+            # its own kernel path, so each model family may use only its own.
+            if field == "ple_layer_ids":
+                if model_config.architecture not in (
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                ):
+                    raise ValueError(
+                        "disk_offload for PLE tables requires a Qwen4Exp model."
+                    )
+            elif field != "engram_layer_ids":
                 raise ValueError(
-                    "disk_offload requires a Qwen4Exp or DeepSeek V4.1 model on CUDA"
+                    "disk_offload supports DeepSeek V4.1 Engram tables only."
                 )
 
     def resolve_dp_shared_memory(self, parallel_config: "ParallelConfig") -> None:
