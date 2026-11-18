@@ -142,11 +142,6 @@ __device__ void exact_topk_rescan(const InT* __restrict__ scores,
                 }
               }
             }
-          } else if constexpr (FinalCandidateCapacity > 0) {
-            if (final_round && ordered_prefix > prefix) {
-              const uint32_t pos = atomicAdd(&smem->output_counter, 1);
-              output[pos] = static_cast<int32_t>(idx);
-            }
           }
         });
     __syncthreads();
@@ -196,46 +191,49 @@ __device__ void exact_topk_rescan(const InT* __restrict__ scores,
 
   const uint32_t equal_count = smem->remaining;
   const uint32_t equal_base = TopK - equal_count;
-  const auto collect = [&](uint32_t idx, float score) {
-    const uint32_t ordered = convert_to_uint32_v2(score);
-    if (ordered > pivot) {
-      const uint32_t pos = atomicAdd(&smem->output_counter, 1);
-      output[pos] = static_cast<int32_t>(idx);
-    } else if (ordered == pivot) {
-      const uint32_t pos = atomicAdd(&smem->histogram[0], 1);
-      if (pos < equal_count) {
-        output[equal_base + pos] = static_cast<int32_t>(idx);
-      }
-    }
-  };
 
   if constexpr (FinalCandidateCapacity > 0) {
-    // Keys above the final round's prefix are already in the output.
-    const uint32_t candidate_count = smem->candidate_count;
-    if (candidate_count <= FinalCandidateCapacity) {
-      for (uint32_t i = tx; i < candidate_count; i += BlockSize) {
-        const uint32_t idx = final_candidates[i];
-        collect(idx, to_float(scores[idx]));
-      }
-    } else if (smem->pivot_count == candidate_count) {
-      // Every key under the final prefix equals the pivot (heavy ties), so
-      // any equal_count staged candidates complete the output.
-      for (uint32_t i = tx; i < equal_count; i += BlockSize) {
-        output[equal_base + i] = final_candidates[i];
-      }
-    } else {
-      constexpr uint32_t kFinalPrefixMask =
-          Radix::prefix_mask(Radix::kRounds - 1);
-      scan_scores<BlockSize, VecSize>(
-          scores, length, [&](uint32_t idx, float score) {
-            if ((convert_to_uint32_v2(score) & kFinalPrefixMask) ==
-                (pivot & kFinalPrefixMask)) {
-              collect(idx, score);
-            }
-          });
-    }
+    // The final round staged the candidates that match its prefix; the keys
+    // strictly above that prefix were never staged, so the whole row has to
+    // be rescanned for them. Both groups are selected with the index-ordered
+    // sweep, so the output order and the selected set are both deterministic
+    // (#50576).
+    //
+    // "Above the pivot" means: a strictly larger final prefix, or the same
+    // final prefix with a larger key. Keys with a smaller final prefix are
+    // below the pivot and are not selected.
+    constexpr uint32_t kFinalPrefixMask = Radix::prefix_mask(Radix::kRounds - 1);
+    const uint32_t pivot_prefix = pivot & kFinalPrefixMask;
+    select_index_ordered<BlockSize>(
+        length, TopK - equal_count, equal_count, output, &smem->output_counter,
+        smem->warp_sum,
+        [&](uint32_t idx) {
+          const uint32_t ordered = convert_to_uint32_v2(to_float(scores[idx]));
+          const uint32_t prefix = ordered & kFinalPrefixMask;
+          if (prefix > pivot_prefix) return true;
+          return prefix == pivot_prefix && ordered > pivot;
+        },
+        [&](uint32_t idx) {
+          const uint32_t ordered = convert_to_uint32_v2(to_float(scores[idx]));
+          return (ordered & kFinalPrefixMask) == pivot_prefix &&
+                 ordered == pivot;
+        });
   } else {
-    scan_scores<BlockSize, VecSize>(scores, length, collect);
+    // Deterministic index-ordered selection sweep. The historical version
+    // claimed output slots FCFS, so both the output order and (when exact
+    // ties straddled the k boundary) the selected set depended on warp
+    // scheduling (#50576). The sweep assigns each selected element a stable
+    // position in ascending index order and breaks exact ties by the lowest
+    // index, matching torch.topk.
+    select_index_ordered<BlockSize>(
+        length, TopK - equal_count, equal_count, output, &smem->output_counter,
+        smem->warp_sum,
+        [&](uint32_t idx) {
+          return convert_to_uint32_v2(to_float(scores[idx])) > pivot;
+        },
+        [&](uint32_t idx) {
+          return convert_to_uint32_v2(to_float(scores[idx])) == pivot;
+        });
   }
   __syncthreads();
 }
@@ -449,6 +447,68 @@ __device__ __forceinline__ bool exact_topk_refine_registers(
   }
   __syncthreads();
   return true;
+}
+
+// Deterministic index-ordered selection (see #50576).
+//
+// Scans the row once and assigns every selected element a stable slot in
+// ascending index order, using per-iteration block prefix scans instead of
+// first-come-first-served atomicAdds. The selected SET among exactly-tied
+// candidates therefore no longer depends on warp scheduling, and the
+// tie-break follows the (value desc, index asc) contract.
+template <uint32_t BlockSize, typename PredDef, typename PredTie>
+__device__ __forceinline__ void select_index_ordered(
+    uint32_t length, uint32_t num_definite, uint32_t tie_slots,
+    int32_t* __restrict__ output, uint32_t* counters, uint32_t* warp_sums,
+    PredDef pred_def, PredTie pred_tie) {
+  constexpr uint32_t kWarps = BlockSize / kWarpSize;
+  static_assert(kWarps == 32, "one warp total per lane");
+  const uint32_t tx = threadIdx.x;
+  const uint32_t lane = tx % kWarpSize;
+  const uint32_t warp = tx / kWarpSize;
+
+  if (tx == 0) {
+    counters[0] = 0;  // running count of definite selections
+    counters[1] = 0;  // running count of boundary ties seen
+  }
+  __syncthreads();
+
+  for (uint32_t base = 0; base < length; base += BlockSize) {
+    const uint32_t idx = base + tx;
+    bool is_def = false, is_tie = false;
+    if (idx < length) {
+      is_def = pred_def(idx);
+      if (!is_def) is_tie = pred_tie(idx);
+    }
+
+    const uint32_t packed = (is_def ? 0x10000u : 0u) | (is_tie ? 1u : 0u);
+    const uint32_t winc = warp_inclusive_sum(lane, packed);
+    if (lane == kWarpSize - 1) warp_sums[warp] = winc;
+    __syncthreads();
+
+    const uint32_t wtmp = warp_sums[lane];
+    const uint32_t iter_total = warp_reduce_sum_full(wtmp);
+    const uint32_t inter_prefix = warp_reduce_sum_full(lane < warp ? wtmp : 0);
+    const uint32_t thread_excl = inter_prefix + (winc - packed);
+
+    uint32_t def_prefix = counters[0] + (thread_excl >> 16);
+    uint32_t tie_prefix = counters[1] + (thread_excl & 0xFFFF);
+    if (is_def) {
+      output[def_prefix] = static_cast<int32_t>(idx);
+      def_prefix++;
+    } else if (is_tie) {
+      if (tie_prefix < tie_slots) {
+        output[num_definite + tie_prefix] = static_cast<int32_t>(idx);
+      }
+      tie_prefix++;
+    }
+    __syncthreads();
+    if (tx == 0) {
+      counters[0] += iter_total >> 16;
+      counters[1] += iter_total & 0xFFFF;
+    }
+    __syncthreads();
+  }
 }
 
 }  // namespace topk_histogram_4096
