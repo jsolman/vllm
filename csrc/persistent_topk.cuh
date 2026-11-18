@@ -552,44 +552,51 @@ __device__ void radix_topk(const InT* __restrict__ row_input,
     __syncthreads();
   }  // end 4 radix rounds
 
-  // -- Count local > pivot elements --
+  // -- Stage 3: deterministic collection (see #50576) --
+  //
+  // The historical collection claimed per-CTA output ranges FCFS on a global
+  // counter and resolved == pivot ties FCFS across CTAs, so both output
+  // order and the tie set depended on CTA/warp scheduling. Deterministic
+  // scheme: each CTA publishes its (gt, eq) counts, a barrier makes them
+  // visible, then every CTA derives its exclusive bases from lower-numbered
+  // CTAs (chunks are contiguous index ranges, so CTA order == index order)
+  // and writes via index-ordered per-iteration prefix scans. Output: all
+  // > pivot indices in ascending order, then the first (TopK - total_gt)
+  // == pivot indices in ascending order.
   const uint32_t ordered_pivot = shared_scalars[0];
+  const uint32_t tie_slots = shared_scalars[1];
 
-  if (tx == 0) suffix_sum[0] = 0;
-  __syncthreads();
-
-  uint32_t my_gt_count = 0;
-  for (uint32_t i = tx; i < actual_chunk_size; i += kThreadsPerBlock) {
-    if (shared_ordered[i] > ordered_pivot) my_gt_count++;
-  }
-  for (int offset = 16; offset > 0; offset /= 2) {
-    my_gt_count += __shfl_down_sync(0xffffffff, my_gt_count, offset);
-  }
-  if (tx % 32 == 0 && my_gt_count > 0) {
-    atomicAdd(&suffix_sum[0], my_gt_count);
-  }
-  __syncthreads();
-  const uint32_t local_gt_count = suffix_sum[0];
-
-  // -- Stage 3: Collect top-k indices --
+  // Local counts (deterministic block reduction).
   if (tx == 0) {
-    local_histogram[0] = 0;
-    if (local_gt_count > 0) {
-      local_histogram[1] =
-          atomicAdd(&state->output_counter, static_cast<int>(local_gt_count));
+    suffix_sum[0] = 0;
+    suffix_sum[1] = 0;
+  }
+  __syncthreads();
+  {
+    uint32_t my_gt = 0, my_eq = 0;
+    for (uint32_t i = tx; i < actual_chunk_size; i += kThreadsPerBlock) {
+      const uint32_t v = shared_ordered[i];
+      my_gt += (v > ordered_pivot);
+      my_eq += (v == ordered_pivot);
+    }
+    for (int offset = 16; offset > 0; offset /= 2) {
+      my_gt += __shfl_down_sync(0xffffffff, my_gt, offset);
+      my_eq += __shfl_down_sync(0xffffffff, my_eq, offset);
+    }
+    if (tx % 32 == 0) {
+      if (my_gt > 0) atomicAdd(&suffix_sum[0], my_gt);
+      if (my_eq > 0) atomicAdd(&suffix_sum[1], my_eq);
     }
   }
   __syncthreads();
 
-  for (uint32_t i = tx; i < actual_chunk_size; i += kThreadsPerBlock) {
-    if (shared_ordered[i] > ordered_pivot) {
-      uint32_t local_pos = atomicAdd(&local_histogram[0], 1);
-      int pos = static_cast<int>(local_histogram[1]) + local_pos;
-      row_output[pos] = static_cast<int32_t>(my_chunk_start + i);
-    }
-  }
-
+  // Publish packed counts. chunk_size is bounded by shared memory
+  // (< 64K elements), so 16 bits per component suffice. The counts buffer
+  // reuses the histogram slot that is not referenced again until it is
+  // zeroed (behind a barrier) in the next iteration's round 0/1.
+  uint32_t* counts_buf = state->histogram[(radix_iter * 4 + 5) % 3];
   if (tx == 0) {
+    counts_buf[cta_in_group] = (suffix_sum[0] << 16) | suffix_sum[1];
     red_release(&state->arrival_counter, 1);
   }
   wait_ge(&state->arrival_counter,
@@ -597,16 +604,73 @@ __device__ void radix_topk(const InT* __restrict__ row_input,
   barrier_phase++;
   __syncthreads();
 
-  for (uint32_t i = tx; i < actual_chunk_size; i += kThreadsPerBlock) {
-    if (shared_ordered[i] == ordered_pivot) {
-      int pos = atomicAdd(&state->output_counter, 1);
-      if (pos < TopK) {
-        row_output[pos] = static_cast<int32_t>(my_chunk_start + i);
+  uint32_t my_gt_base = 0, my_eq_base = 0, total_gt = 0;
+  for (uint32_t c = 0; c < ctas_per_group; ++c) {
+    const uint32_t packed = counts_buf[c];
+    const uint32_t gt_c = packed >> 16;
+    if (c < cta_in_group) {
+      my_gt_base += gt_c;
+      my_eq_base += packed & 0xFFFF;
+    }
+    total_gt += gt_c;
+  }
+
+  // Index-ordered selection sweep over this CTA's chunk.
+  uint32_t* warp_sums = local_histogram;        // 32 entries scratch
+  uint32_t* running = local_histogram + 32;     // [def, tie]
+  if (tx == 0) {
+    running[0] = 0;
+    running[1] = 0;
+  }
+  __syncthreads();
+
+  const uint32_t lane = tx & 31;
+  const uint32_t warp_id = tx >> 5;
+  for (uint32_t chunk = 0; chunk < actual_chunk_size;
+       chunk += kThreadsPerBlock) {
+    const uint32_t i = chunk + tx;
+    bool is_def = false, is_tie = false;
+    if (i < actual_chunk_size) {
+      const uint32_t v = shared_ordered[i];
+      is_def = (v > ordered_pivot);
+      is_tie = (v == ordered_pivot);
+    }
+
+    const uint32_t packed = (is_def ? 0x10000u : 0u) | (is_tie ? 1u : 0u);
+    uint32_t winc = packed;
+#pragma unroll
+    for (uint32_t o = 1; o < 32; o *= 2) {
+      const uint32_t n = __shfl_up_sync(0xffffffff, winc, o);
+      if (lane >= o) winc += n;
+    }
+    if (lane == 31) warp_sums[warp_id] = winc;
+    __syncthreads();
+
+    uint32_t inter_prefix = 0, iter_total = 0;
+#pragma unroll
+    for (uint32_t w = 0; w < kThreadsPerBlock / 32; ++w) {
+      const uint32_t ws = warp_sums[w];
+      if (w < warp_id) inter_prefix += ws;
+      iter_total += ws;
+    }
+    const uint32_t thread_excl = inter_prefix + (winc - packed);
+
+    if (is_def) {
+      const uint32_t pos = my_gt_base + running[0] + (thread_excl >> 16);
+      row_output[pos] = static_cast<int32_t>(my_chunk_start + i);
+    } else if (is_tie) {
+      const uint32_t rank = my_eq_base + running[1] + (thread_excl & 0xFFFF);
+      if (rank < tie_slots) {
+        row_output[total_gt + rank] = static_cast<int32_t>(my_chunk_start + i);
       }
     }
+    __syncthreads();
+    if (tx == 0) {
+      running[0] += iter_total >> 16;
+      running[1] += iter_total & 0xFFFF;
+    }
+    __syncthreads();
   }
-  // The CTA's next row reuses this smem; finish the tie loop before it does.
-  __syncthreads();
 }
 
 // ============================================================================
