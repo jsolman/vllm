@@ -3,6 +3,7 @@
 """Fused MoE utilities for GPTQ."""
 
 import math
+import os
 from collections.abc import Callable
 
 import torch
@@ -56,6 +57,19 @@ from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
 
 
+# CANONICALISE THE EXPERT SLOT ORDER.
+#
+# moe_sum reduces a token's top-k experts in SLOT order, and the align
+# assigns the slots with atomicAdd, so the ORDER of a token's experts within
+# its slots differs between runs. FP addition is not associative, so a
+# different summation order gives a different result - a ~1e-7 relative
+# perturbation that 40 layers amplify into a ~0.5-nat difference in the
+# logits. Sorting each token's experts by expert id makes the slot order
+# canonical; the routing weights are indexed by the slot, so they must be
+# permuted to match.
+_DSV41_CANONICAL_EXPERTS = (
+    os.environ.get("VLLM_DSV41_CANONICAL_EXPERTS", "1") == "1")
+
 def _dsv41_quant_act_fp8(x: torch.Tensor) -> torch.Tensor:
     """Match the reference's FP8 activation quantisation for FP4-weight GEMMs.
 
@@ -82,6 +96,7 @@ def _dsv41_quant_act_fp8(x: torch.Tensor) -> torch.Tensor:
     # reference's fp8_block_size=32 / scale_fmt="ue8m0".
     q, s = per_token_group_quant_fp8(x, group_size=32, use_ue8m0=True)
     return (q.to(torch.float32) * s.repeat_interleave(32, dim=1)).to(x.dtype)
+
 
 
 def _fused_marlin_moe(
@@ -337,6 +352,12 @@ def fused_marlin_moe(
     for block_size_m in [8, 16, 32, 48, 64]:
         if M * topk / E / block_size_m < 0.9:
             break
+
+    if _DSV41_CANONICAL_EXPERTS and topk_ids.numel():
+        _order = torch.argsort(topk_ids.to(torch.int64), dim=1, stable=True)
+        topk_ids = torch.gather(topk_ids, 1, _order)
+        if topk_weights.shape == topk_ids.shape:
+            topk_weights = torch.gather(topk_weights, 1, _order)
 
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
         topk_ids,
