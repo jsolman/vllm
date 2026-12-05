@@ -3,6 +3,7 @@
 """Shared MHA implementation and metadata builder for sparse MLA backends."""
 
 import math
+import os
 from dataclasses import dataclass, replace
 from shutil import which
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
@@ -684,9 +685,11 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
     """Sparse MLA base with dense and masked-MHA prefill paths."""
 
     is_sparse = True
-    # Reuse the index group's top-k conversion only for uniform decode batches
-    # of multi-layer groups; other batches convert per layer.
-    group_conversion_decode_only: ClassVar[bool] = False
+    # Reuse the index group's shared top-k conversion only for uniform decode
+    # batches of multi-layer groups; other batches convert per layer, inline.
+    group_conversion_decode_only: ClassVar[bool] = (
+        os.environ.get("VLLM_DSV41_INLINE_TOPK_CONVERT", "1") == "1"
+    )
     # Whether forward_mqa runs ShardQ metadata and is validated.
     supports_shardq: ClassVar[bool] = False
 
