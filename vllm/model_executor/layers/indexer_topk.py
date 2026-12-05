@@ -20,10 +20,9 @@ RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 # sparse attention reduces over them, so the same request can yield slightly
 # different BF16 rounding. Sorting makes that reduction reproducible. It is a
 # permutation of the already-selected positions - no position is added,
-# dropped or re-ranked - and it is OFF by default: it costs a sort on every
-# decode step and buys only reproducibility, which is not a property the
-# serving stack needs. Enable to isolate run-to-run differences.
-_CANONICAL_TOPK = os.environ.get("VLLM_DSV41_CANONICAL_TOPK", "0") == "1"
+# dropped or re-ranked. ON by default: the DSv4.1 decode attractor lives on
+# exact logit ties, so a reduction-order change is a behaviour change.
+_CANONICAL_TOPK = os.environ.get("VLLM_DSV41_CANONICAL_TOPK", "1") == "1"
 
 
 def _sort_topk_rows(out: torch.Tensor) -> None:

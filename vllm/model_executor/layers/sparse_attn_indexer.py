@@ -3,6 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -79,6 +80,47 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
+
+
+# CANONICALISE THE TOP-K's OUTPUT ORDER.
+#
+# The compiled top-k returns the selected positions in thread-arrival
+# order, and the sparse attention REDUCES over the selected positions
+# (the softmax denominator and the weighted sum), so the reduction order
+# changes the BF16 rounding of the result: the same request yields a
+# slightly different attention output on every run. The attention is
+# order-invariant in exact arithmetic, so sorting the selection ASCENDING
+# costs nothing and makes the reduction deterministic.
+#
+# The -1 padding must stay at the END, so only the valid prefix is
+# sorted.
+_CANONICAL_TOPK = os.environ.get("VLLM_DSV41_CANONICAL_TOPK", "1") == "1"
+
+
+def _sort_topk_rows(out: torch.Tensor) -> None:
+    """Sort each row's selected positions ascending, in place."""
+    if out.numel() == 0:
+        return
+    valid = (out >= 0).sum(dim=1)
+    if int(valid.min()) == out.shape[1] and int(valid.max()) == out.shape[1]:
+        # Every row is full: sort the whole row.
+        #
+        # NOTE: the IN-PLACE sort (out.sort(dim=1)) is BROKEN in this
+        # build - it silently leaves the tensor unchanged for an int32
+        # CUDA tensor of this shape. The out-of-place form
+        # (torch.sort(out, dim=1).values) is correct, so use it and copy
+        # the result back.
+        out.copy_(torch.sort(out, dim=1).values)
+        return
+    # A ragged sort: the -1 padding must stay at the END. Replace the
+    # padding with a large sentinel, sort ascending (stable, so the
+    # valid entries keep their relative order among equal values), then
+    # put the padding back.
+    big = torch.iinfo(torch.int32).max
+    padded = torch.where(out >= 0, out, torch.full_like(out, big))
+    order = torch.argsort(padded.to(torch.int64), dim=1, stable=True)
+    out.copy_(torch.gather(padded, 1, order))
+    out.copy_(torch.where(out == big, torch.full_like(out, -1), out))
 
 if TYPE_CHECKING:
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
@@ -1013,6 +1055,8 @@ def sparse_attn_indexer(
                             logits.stride(1),
                             topk_tokens,
                         )
+                        if _CANONICAL_TOPK:
+                            _sort_topk_rows(topk_indices[rows])
 
             if deinterleave_idx is None:
                 # Under the PCP path the top-k already ran over the whole

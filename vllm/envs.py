@@ -328,7 +328,7 @@ if TYPE_CHECKING:
     # registered here to keep the platform's env validator from logging them
     # as unknown.
     VLLM_DSV41_FP4_ACT_QUANT: bool = False
-    VLLM_DSV41_CANONICAL_TOPK: bool = False
+    VLLM_DSV41_CANONICAL_TOPK: bool = True
     VLLM_DSV41_THINKING_MODE: str = ""
     VLLM_REASONING_MAX_TEMPERATURE: str = ""
     VLLM_SPARSE_DECODE_NUM_SPLITS: str = ""
@@ -2292,7 +2292,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Sort the decode top-k's selected positions ascending, so the sparse
     # attention's reduction over them is reproducible.
     "VLLM_DSV41_CANONICAL_TOPK": lambda: os.getenv(
-        "VLLM_DSV41_CANONICAL_TOPK", "0"
+        "VLLM_DSV41_CANONICAL_TOPK", "1"
     ).strip().lower() in ("1", "true", "on"),
     # The thinking mode the DSv4.1 tokenizer and parser must agree on:
     # "thinking" (the reference deployment's default) or "chat".
