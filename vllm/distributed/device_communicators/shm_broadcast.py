@@ -6,10 +6,12 @@ import io
 import os
 import pickle
 import shutil
+import struct
 import sys
 import threading
 import time
 import weakref
+import zlib
 from collections.abc import Sized
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -79,6 +81,89 @@ SHM_NOTIFY_POLL_INTERVAL_S = 2.0
 
 
 from_bytes_big = functools.partial(int.from_bytes, byteorder="big")
+
+# On-wire envelope prepended to the first (pickle) frame of every broadcast
+# message: magic, writer sequence number, payload length and CRC32 over the
+# payload and every out-of-band buffer in order. Readers verify it before
+# unpickling; a mismatch means the bytes received are not the bytes the
+# writer produced, and the reader dumps the raw frame for post-mortem
+# instead of failing with an opaque unpickler error.
+_ENVELOPE_MAGIC = b"VLMQ"
+_ENVELOPE = struct.Struct("<4sQII")
+_ENVELOPE_SIZE = _ENVELOPE.size
+
+
+def _envelope_crc(payload, oob_buffers) -> int:
+    crc = zlib.crc32(payload)
+    for buf in oob_buffers:
+        crc = zlib.crc32(buf, crc)
+    return crc & 0xFFFFFFFF
+
+
+def _dump_bad_message(side: str, view, oob_buffers, reason: str) -> None:
+    try:
+        path = f"/tmp/vllm_bad_msg_{os.getpid()}_{time.strftime('%Y%m%d-%H%M%S')}.bin"
+        with open(path, "wb") as f:
+            f.write(bytes(view[: 8 << 20]))
+    except Exception:
+        path = "<dump failed>"
+    logger.error(
+        "MessageQueue %s reader: corrupt message (%s): frame_len=%d "
+        "first64=%s oob_count=%d oob_lens=%s dump=%s",
+        side,
+        reason,
+        len(view),
+        bytes(view[:64]).hex(),
+        len(oob_buffers),
+        [len(b) for b in oob_buffers],
+        path,
+    )
+
+
+def _unpickle_enveloped(first_frame, oob_buffers, side: str):
+    """Verify the writer envelope, then unpickle the message."""
+    view = (
+        first_frame.buffer
+        if hasattr(first_frame, "buffer")
+        else memoryview(first_frame)
+    )
+    if len(view) < _ENVELOPE_SIZE:
+        _dump_bad_message(side, view, oob_buffers, "short frame")
+        raise ValueError(f"MessageQueue {side}: frame shorter than envelope")
+    magic, seq, payload_len, expected_crc = _ENVELOPE.unpack_from(view, 0)
+    payload = view[_ENVELOPE_SIZE:]
+    if magic != _ENVELOPE_MAGIC:
+        _dump_bad_message(side, view, oob_buffers, f"bad magic {magic!r}")
+        raise ValueError(f"MessageQueue {side}: bad envelope magic {magic!r}")
+    if payload_len != len(payload):
+        _dump_bad_message(
+            side,
+            view,
+            oob_buffers,
+            f"length mismatch envelope={payload_len} frame={len(payload)}",
+        )
+        raise ValueError(
+            f"MessageQueue {side}: payload length {payload_len} != {len(payload)}"
+        )
+    actual_crc = _envelope_crc(payload, oob_buffers)
+    if actual_crc != expected_crc:
+        _dump_bad_message(
+            side,
+            view,
+            oob_buffers,
+            f"crc mismatch envelope={expected_crc:08x} actual={actual_crc:08x}",
+        )
+        raise ValueError(
+            f"MessageQueue {side}: crc {expected_crc:08x} != {actual_crc:08x} "
+            f"(seq={seq})"
+        )
+    try:
+        return pickle.loads(payload, buffers=oob_buffers)
+    except Exception as exc:
+        _dump_bad_message(
+            side, view, oob_buffers, f"unpickle failed: {type(exc).__name__}: {exc}"
+        )
+        raise
 
 
 # Memory fence for cross-process shared memory visibility.
@@ -516,6 +601,7 @@ class MessageQueue:
         n_remote_reader = n_reader - n_local_reader
         self.n_remote_reader = n_remote_reader
         self.shutting_down = False
+        self._send_seq = 0
         context = Context()
 
         self.tensor_arena: ShmTensorArena | None = None
@@ -993,7 +1079,13 @@ class MessageQueue:
                 )
             pickler.dispatch_table = dispatch_table
             pickler.dump(obj)
-            all_buffers[0] = bio.getvalue()
+            payload = bio.getvalue()
+        self._send_seq += 1
+        crc = _envelope_crc(payload, all_buffers[1:])
+        all_buffers[0] = (
+            _ENVELOPE.pack(_ENVELOPE_MAGIC, self._send_seq, len(payload), crc)
+            + payload
+        )
         if self.n_local_reader > 0:
             if total_bytes + len(all_buffers[0]) >= self.buffer.max_chunk_bytes:
                 with self.acquire_write(timeout) as buf:
@@ -1043,7 +1135,7 @@ class MessageQueue:
                         buffer = buf[buf_offset:offset]
                         # Out-of-band arrays may outlive this reusable ring slot.
                         all_buffers.append(buffer if i == 0 else bytearray(buffer))
-                    obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
+                    obj = _unpickle_enveloped(all_buffers[0], all_buffers[1:], "local")
             if overflow:
                 obj = MessageQueue.recv(self.local_socket, timeout)
         elif self._is_remote_reader:
@@ -1059,7 +1151,7 @@ class MessageQueue:
         if not socket.poll(timeout=timeout_ms):
             raise TimeoutError
         recv, *recv_oob = socket.recv_multipart(copy=False)
-        return pickle.loads(recv, buffers=recv_oob)
+        return _unpickle_enveloped(recv, recv_oob, "remote")
 
     def broadcast_object(self, obj=None):
         if self._is_writer:
