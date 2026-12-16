@@ -233,6 +233,19 @@ class KVCacheSpec:
         return 0
 
     @property
+    def prefix_cache_token_alignment(self) -> int:
+        """Token alignment a cache hit must respect for this group's consumers.
+
+        Groups whose per-token state is derived across fixed token windows
+        (e.g. a compressor pooling ``compress_ratio`` consecutive tokens into
+        one latent) need a resumed prefill to start at a window boundary;
+        otherwise the first window would recompute without the rows that
+        opened it. Cache hits are already scheduler-block aligned, so only
+        non-block-aligned resume points need this.
+        """
+        return 1
+
+    @property
     def num_heads(self) -> int:
         raise NotImplementedError
 
@@ -988,6 +1001,16 @@ class CircularBufferSpec(AttentionSpec):
     drafts included, before acceptance is known, while the next step still
     reads the open group's committed keys from the ring.
     """
+
+    compress_ratio: int = 1
+    """Tokens pooled into one latent by this ring's consumer. A resumed
+    prefill must start at a multiple of it: the compressor closes a group
+    by reading the ring row of the token before it, which a fresh request's
+    ring does not hold for resumed (prefix-cached) tokens."""
+
+    @property
+    def prefix_cache_token_alignment(self) -> int:
+        return self.compress_ratio
 
     @property
     def block_table_token_alignment(self) -> int | None:
