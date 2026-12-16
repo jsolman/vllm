@@ -131,6 +131,12 @@ if TYPE_CHECKING:
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_DISABLED_KERNELS: list[str] = []
+    # Pad a prefix-cache-hit prefill's token batch up to the row count its
+    # cold counterpart would have run (chunked-prefill boundary math), so
+    # every GEMM sees a batch-shape-invariant M. cuBLAS picks tiles/split-k
+    # per shape; a different M changes float accumulation order and flips
+    # near-tie argmax between cache states.
+    VLLM_PAD_PREFILL_TO_COLD_SHAPE: bool = False
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
@@ -1337,6 +1343,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD": lambda: (
         os.getenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "True").lower()
         in ("true", "1")
+    ),
+    # Pad a prefix-cache-hit prefill's token batch up to the row count its
+    # cold counterpart would have run (chunked-prefill boundary math), so
+    # every GEMM sees a batch-shape-invariant M. cuBLAS picks tiles/split-k
+    # per shape; a different M changes float accumulation order and flips
+    # near-tie argmax between cache states.
+    "VLLM_PAD_PREFILL_TO_COLD_SHAPE": lambda: (
+        os.getenv("VLLM_PAD_PREFILL_TO_COLD_SHAPE", "0").lower() in ("true", "1")
     ),
     # Disable aiter ops unless specifically enabled.
     # Acts as a parent switch to enable the rest of the other operations.

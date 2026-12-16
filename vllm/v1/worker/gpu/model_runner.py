@@ -1455,6 +1455,49 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_reqs, num_toks, max_query_len, decode_graph_eligible
         )
 
+    def _cold_shape_pad_tokens(self, batch_req_state: "BatchReqState") -> int:
+        """Row-count padding that makes a prefix-hit prefill GEMM-shape match
+        its cold counterpart.
+
+        cuBLAS selects tiles and split-k per GEMM shape, so the same row can
+        accumulate in a different order -- and land ~1 ulp off -- between a
+        cold prefill (M = the full chunk) and a prefix-cache-hit prefill
+        (M = the uncached suffix only). With a chunked-prefill budget B, the
+        cold run of the chunk that ends at position ``e`` carries
+        ``e - floor((e - 1) / B) * B`` rows regardless of how much prefix was
+        cached; a hit schedule of the same chunk carries fewer. Padding the
+        batch up to that cold row count restores the cold GEMM shape, so the
+        suffix rows compute bit-identically whether the prefix was reused or
+        recomputed. Pad rows are inert: attention metadata, cache inserts and
+        logits all use the real per-request boundaries; the padded rows only
+        widen the batched GEMMs.
+        """
+        if not envs.VLLM_PAD_PREFILL_TO_COLD_SHAPE:
+            return 0
+        budget = self.scheduler_config.max_num_batched_tokens
+        if budget <= 0:
+            return 0
+        num_scheduled_tokens = batch_req_state.num_scheduled_tokens
+        pad = 0
+        for i in range(len(batch_req_state.req_ids)):
+            if not batch_req_state.is_prefilling_np[i]:
+                continue
+            if (
+                batch_req_state.num_draft_tokens_np is not None
+                and batch_req_state.num_draft_tokens_np[i] > 0
+            ):
+                # Speculative prefill rows interleave draft tokens; the cold
+                # counterpart's row count is not reconstructible here.
+                continue
+            end = (
+                batch_req_state.num_computed_prefill_tokens_np[i]
+                + num_scheduled_tokens[i]
+            )
+            j = (end - 1) // budget
+            cold_rows = end - j * budget
+            pad += max(0, cold_rows - num_scheduled_tokens[i])
+        return pad
+
     def prepare_inputs(
         self,
         scheduler_output: SchedulerOutput,
@@ -1464,6 +1507,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> InputBatch:
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
+        # Cold-shape padding: widen the batch so a prefix-hit prefill's GEMMs
+        # run at the cold counterpart's row count (see _cold_shape_pad_tokens).
+        num_tokens_after_padding = max(
+            num_tokens_after_padding,
+            num_tokens + self._cold_shape_pad_tokens(batch_req_state),
+        )
+        if num_tokens_after_padding > self.max_num_tokens:
+            # Never exceed the runner's buffer budget; the pad is a best-effort
+            # shape normalization, not a correctness requirement.
+            num_tokens_after_padding = self.max_num_tokens
+        # Pad rows beyond the scheduled tokens: zero the inputs so stale
+        # buffer contents cannot ride the padding through the GEMMs. The pad
+        # changes only the batched-GEMM shape; no kernel reads these rows
+        # semantically (attention metadata, cache inserts and logits all use
+        # the real per-request boundaries).
+        if num_tokens_after_padding > num_tokens:
+            self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
+            self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
         if envs.VLLM_MOE_SKIP_PADDING:
