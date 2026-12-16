@@ -5,6 +5,7 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -680,6 +681,40 @@ def test_v2_runner_snapshots_late_interleave_adjustment(monkeypatch):
         runner.initialize_kv_cache(SimpleNamespace())
 
     assert runner.cp_interleave == 16
+
+
+
+def test_cold_shape_pad_tokens_matches_cold_chunk_row_count(monkeypatch):
+    """A prefix-hit prefill is padded to the row count the cold chunk carries."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    import vllm.v1.worker.gpu.model_runner as mr_mod
+
+    monkeypatch.setattr(mr_mod.envs, "VLLM_PAD_PREFILL_TO_COLD_SHAPE", True)
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096)
+    )
+
+    def pad(num_sched, num_prefill_computed, draft=0, prefilling=True):
+        state = SimpleNamespace(
+            req_ids=["r"],
+            num_scheduled_tokens=np.array([num_sched], dtype=np.int32),
+            is_prefilling_np=np.array([prefilling]),
+            num_draft_tokens_np=np.array([draft]),
+            num_computed_prefill_tokens_np=np.array(
+                [num_prefill_computed], dtype=np.int32
+            ),
+        )
+        return GPUModelRunner._cold_shape_pad_tokens(runner, state)
+
+    # Cold run would carry 1100 rows; the hit carries 100.
+    assert pad(100, 1000) == 1000
+    # Second chunk ends exactly on the budget: cold rows stay the full budget.
+    assert pad(96, 4000) == 4000
+    # Chunk crossing the budget boundary: cold rows = end - budget.
+    assert pad(1, 4096) == 0
+    # Speculative prefill rows are not padded; decode rows are not padded.
+    assert pad(100, 1000, draft=2) == 0
+    assert pad(100, 1000, prefilling=False) == 0
 
 
 def test_get_block_table_width_aligns_to_128_tokens():
