@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import math
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -360,6 +361,23 @@ class Scheduler(SchedulerInterface):
             f"Prefix replay windows should agree: {sorted(replay_windows)}"
         )
         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
+        # Groups whose per-token state spans fixed token windows (the DSV4.1
+        # compressor ring) need a resumed prefill to start on a window
+        # boundary: the consumer closes a window by reading its opening row
+        # from per-request state that a resumed request does not have.
+        # Block-aligned cache hits are already aligned; this guards the
+        # non-block-aligned resume points.
+        aligns = {
+            group.prefix_cache_token_alignment
+            for group in kv_cache_config.kv_cache_groups
+        }
+        self.prefix_cache_token_alignment = 1
+        for align in aligns:
+            if align > 1:
+                self.prefix_cache_token_alignment = (
+                    self.prefix_cache_token_alignment * align
+                    // math.gcd(self.prefix_cache_token_alignment, align)
+                )
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
         # The model runner skips drafting in steps where no scheduled request
         # can use the drafts. Only drafters with their own forward pass reserve
@@ -1344,6 +1362,13 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
+                    # Windowed per-token state (compressor ring) opens its
+                    # group from per-request rows the resumed request does
+                    # not have; floor the resume point to its boundary.
+                    align = self.prefix_cache_token_alignment
+                    if align > 1 and num_computed_tokens % align:
+                        num_computed_tokens -= num_computed_tokens % align
+                        request.num_computed_tokens = num_computed_tokens
                     effective_computed_tokens = num_computed_tokens
 
                     if self._ec_transfer_pending(request, effective_computed_tokens):
@@ -3080,6 +3105,12 @@ class Scheduler(SchedulerInterface):
         # materialized frontier.
         safe_frontier = request.num_computed_tokens - request.num_output_placeholders
         assert safe_frontier >= 0
+        # Windowed per-token state (compressor ring) opens its group from
+        # per-request rows the resumed request does not have; keep the
+        # frontier on the window boundary.
+        align = self.prefix_cache_token_alignment
+        if align > 1 and safe_frontier % align:
+            safe_frontier -= safe_frontier % align
         request.num_computed_tokens = safe_frontier
         request.spec_token_ids = []
         request.drop_stale_output = True

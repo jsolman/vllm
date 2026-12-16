@@ -237,11 +237,18 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
 class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
     """Per-request ring of the open group's [kv, score] rows (ratio > 1)."""
 
-    def __init__(self, state_dim: int, dtype: torch.dtype, prefix: str):
+    def __init__(
+        self,
+        state_dim: int,
+        dtype: torch.dtype,
+        prefix: str,
+        compress_ratio: int = 1,
+    ):
         super().__init__()
         self.state_dim = state_dim
         self.dtype = dtype
         self.prefix = prefix
+        self.compress_ratio = compress_ratio
         self.kv_cache = torch.tensor([])
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -267,7 +274,9 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
             head_size_v=0,
             dtype=self.dtype,
         )
-        return CircularBufferManager.layer_config(spec)
+        return CircularBufferManager.layer_config(
+            spec, compress_ratio=self.compress_ratio
+        )
 
     def forward(self): ...
 
@@ -341,6 +350,7 @@ class DeepseekCompressor(nn.Module):
                 state_dim=2 * self.head_dim,  # kv_state + score_state
                 dtype=torch.float32,
                 prefix=f"{prefix}.state_cache",
+                compress_ratio=compress_ratio,
             )
             if compress_ratio > 1
             else None

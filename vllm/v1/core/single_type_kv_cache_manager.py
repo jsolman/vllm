@@ -96,6 +96,12 @@ class SingleTypeKVCacheManager(ABC):
         return 0
 
     @classmethod
+    def prefix_cache_token_alignment(cls, config: ManagerConfig) -> int:
+        """Token alignment a resumed prefill must respect for this group's
+        consumers (1 means no constraint)."""
+        return 1
+
+    @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
         """Whether layers with these layouts can share one block table, given
         they already share this manager's policy, block size and DCP sharding."""
@@ -1569,9 +1575,20 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     uses_slot_mapping: ClassVar[bool] = False
     block_table_token_alignment: ClassVar[int | None] = None
 
+    @dataclass(frozen=True, slots=True)
+    class Params(SingleTypeKVCacheManager.Params):
+        compress_ratio: int = 1
+        """Tokens pooled into one latent by this ring's consumer."""
+
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
         return False
+
+    @classmethod
+    def prefix_cache_token_alignment(cls, config: ManagerConfig) -> int:
+        params = config.params
+        assert isinstance(params, CircularBufferManager.Params)
+        return params.compress_ratio
 
     @classmethod
     def max_allocated_blocks_per_request(

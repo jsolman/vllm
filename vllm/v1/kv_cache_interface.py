@@ -757,6 +757,10 @@ class KVCacheGroup:
         return self.manager_cls.prefix_replay_tokens(self.manager_config)
 
     @property
+    def prefix_cache_token_alignment(self) -> int:
+        return self.manager_cls.prefix_cache_token_alignment(self.manager_config)
+
+    @property
     def sliding_window_reach(self) -> int:
         return self.manager_cls.sliding_window_reach(self.manager_config)
 

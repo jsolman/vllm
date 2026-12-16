@@ -685,6 +685,21 @@ def test_circular_buffer_allocates_one_block_for_the_request_lifetime():
     assert manager.req_to_blocks[request_id] == blocks
 
 
+def test_circular_buffer_prefix_cache_token_alignment_is_compress_ratio():
+    """A resumed prefill must start on the ring consumer's window boundary:
+    the policy's alignment is the compressor's compress_ratio (1 if unset)."""
+    spec = CircularBufferManager.layer_config(
+        AttentionSpec(block_size=8, num_kv_heads=1, head_size=8, dtype=torch.bfloat16),
+        compress_ratio=2,
+    )
+    assert new_kv_cache_group(["layer"], spec).prefix_cache_token_alignment == 2
+
+    plain = CircularBufferManager.layer_config(
+        AttentionSpec(block_size=8, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    )
+    assert new_kv_cache_group(["layer"], plain).prefix_cache_token_alignment == 1
+
+
 @pytest.mark.parametrize("record_for_zeroing", [True, False])
 def test_external_kpool_tail_zeroing(record_for_zeroing):
     """The kpool tail ring is never zeroed, transferred or not: a pool only
