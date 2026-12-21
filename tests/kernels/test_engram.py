@@ -1482,6 +1482,32 @@ def _write_engram_checkpoint(path, layer_id, weight, scales, sharded):
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
 )
+def test_engram_disk_table_map_is_idempotent(tmp_path):
+    """Repeated map_checkpoint calls reuse the existing table mappings."""
+    from vllm.models.deepseek_v41.common.engram import EngramDiskTable
+
+    num_rows, dim = 64, 64
+    weight = torch.randint(0, 251, (num_rows, dim), dtype=torch.uint8)
+    scales = torch.randint(0, 251, (num_rows, dim // 32), dtype=torch.uint8)
+    _write_engram_checkpoint(tmp_path, 3, weight, scales, sharded=True)
+    table = EngramDiskTable(
+        dim=dim, scale_dim=dim // 32, max_rows=8, device=torch.device("cuda")
+    )
+    assert table.map(tmp_path, 3, 0, num_rows) is True
+    weight_ptr = table.weight.data_ptr()
+    scales_ptr = table.scales.data_ptr()
+    assert len(table._mappings) == 2
+    assert table.map(tmp_path, 3, 0, num_rows) is False
+    assert len(table._mappings) == 2
+    assert table.weight.data_ptr() == weight_ptr
+    assert table.scales.data_ptr() == scales_ptr
+    with pytest.raises(ValueError, match="already mapped"):
+        table.map(tmp_path, 3, 0, num_rows - 1)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
+)
 @pytest.mark.parametrize("sharded", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("tp_size", [1, 2, 4, 8])

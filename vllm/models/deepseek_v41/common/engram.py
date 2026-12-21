@@ -1086,6 +1086,7 @@ class EngramDiskTable:
         self.weight: torch.Tensor | None = None
         self.scales: torch.Tensor | None = None
         self._mappings: list[mmap.mmap] = []
+        self._mapped_key: tuple[str, int, int, int] | None = None
         host = {"device": "cpu", "pin_memory": True}
         self._host_ids = torch.empty(max_rows, dtype=torch.int64, **host)
         self._host_compact = torch.empty(max_rows, dtype=torch.int64, **host)
@@ -1102,8 +1103,21 @@ class EngramDiskTable:
 
     def map(
         self, checkpoint_dir: Path, layer_id: int, row_start: int, num_rows: int
-    ) -> None:
-        """Map this rank's rows of layer ``layer_id``'s table and scales."""
+    ) -> bool:
+        """Map this rank's rows of layer ``layer_id``'s table and scales.
+
+        Idempotent for the same checkpoint slice: repeated calls reuse the
+        existing mappings instead of leaking another full-table mapping.
+        Returns True when the slice was newly mapped.
+        """
+        map_key = (str(checkpoint_dir), layer_id, row_start, num_rows)
+        if self._mapped_key is not None:
+            if self._mapped_key == map_key:
+                return False
+            raise ValueError(
+                "Engram disk table is already mapped to "
+                f"{self._mapped_key!r}, cannot remap to {map_key!r}"
+            )
         index = checkpoint_dir / "model.safetensors.index.json"
         if index.exists():
             weight_map: dict[str, str] = json.loads(index.read_text())["weight_map"]
@@ -1134,26 +1148,32 @@ class EngramDiskTable:
                 f"missing from the checkpoint in {checkpoint_dir}."
             )
         mapped = []
-        for key, width in ((weight_key, self.dim), (scale_key, self.scale_dim)):
-            path = checkpoint_dir / weight_map[key]
-            offset, shape, dtype = _safetensors_entry(path, key)
+        new_mappings: list[mmap.mmap] = []
+        for tensor_key, width in ((weight_key, self.dim), (scale_key, self.scale_dim)):
+            path = checkpoint_dir / weight_map[tensor_key]
+            offset, shape, dtype = _safetensors_entry(path, tensor_key)
             if (
                 _SAFETENSORS_ITEMSIZE.get(dtype) != 1
                 or len(shape) != 2
                 or shape[1] != width
             ):
                 raise ValueError(
-                    f"Engram disk_offload: {key} is {dtype}{shape}; expected "
+                    f"Engram disk_offload: {tensor_key} is {dtype}{shape}; expected "
                     f"one-byte elements with {width} columns (packed tables are "
                     "not supported)."
                 )
             if row_start + num_rows > shape[0]:
-                raise ValueError(f"Engram disk_offload: {key} has {shape[0]} rows")
+                raise ValueError(
+                    f"Engram disk_offload: {tensor_key} has {shape[0]} rows"
+                )
             mapping, rows = _map_rows(path, offset + row_start * width, width, num_rows)
-            self._mappings.append(mapping)
+            new_mappings.append(mapping)
             mapped.append(rows)
+        self._mappings.extend(new_mappings)
         self.weight, self.scales = mapped
         self.num_rows = num_rows
+        self._mapped_key = map_key
+        return True
 
     def gather(self, local_ids: torch.Tensor) -> int:
         """Stage the distinct rows of ``local_ids`` (rank-local, -1 = not owned).
@@ -1561,12 +1581,13 @@ class ParallelEngramEmbedding(nn.Module):
     def map_checkpoint(self, checkpoint_dir: Path) -> None:
         """Map this rank's rows of the table from the checkpoint files."""
         assert self.disk_table is not None and self.layer_id is not None
-        self.disk_table.map(
+        if not self.disk_table.map(
             checkpoint_dir,
             self.layer_id,
             self.vocab_start_idx,
             self.part_num_embeddings,
-        )
+        ):
+            return
         logger.info(
             "Engram table of layer %d read from the checkpoint files: "
             "%d rows x %d, %.2f GiB per rank stay in the page cache",
