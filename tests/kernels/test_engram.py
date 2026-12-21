@@ -1508,6 +1508,37 @@ def test_engram_disk_table_map_is_idempotent(tmp_path):
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
 )
+def test_engram_disk_page_cache_governor_evicts_touched_chunks(
+    tmp_path, monkeypatch
+):
+    """The governor evicts only touched chunks and clears their touch age."""
+    from vllm.models.deepseek_v41.common.engram import EngramDiskTable
+
+    num_rows, dim = 64, 256
+    weight = torch.randint(0, 251, (num_rows, dim), dtype=torch.uint8)
+    scales = torch.randint(0, 251, (num_rows, dim // 32), dtype=torch.uint8)
+    _write_engram_checkpoint(tmp_path, 3, weight, scales, sharded=True)
+    monkeypatch.setattr(engram_ops, "_ENGRAM_PAGE_CACHE_CHUNK_BYTES", 4096)
+    table = EngramDiskTable(
+        dim=dim, scale_dim=dim // 32, max_rows=8, device=torch.device("cuda")
+    )
+    table.map(tmp_path, 3, 0, num_rows)
+    table._mark_touched(torch.tensor([0, 10, 40], dtype=torch.int64))
+    weight_touch = table._slices[0].last_touch
+    assert weight_touch[0] > 0
+    assert weight_touch[2] > 0
+    assert weight_touch[1] == -1
+    monkeypatch.setenv("VLLM_ENGRAM_DISK_CACHE_LOW_GIB", "1000000000")
+    monkeypatch.setenv("VLLM_ENGRAM_DISK_CACHE_HIGH_GIB", "1000000001")
+    monkeypatch.setattr(engram_ops, "_engram_next_page_cache_check", 0.0)
+    engram_ops._maybe_evict_engram_page_cache()
+    assert all(seq == -1 for seq in table._slices[0].last_touch)
+    assert all(seq == -1 for seq in table._slices[1].last_touch)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
+)
 @pytest.mark.parametrize("sharded", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("tp_size", [1, 2, 4, 8])

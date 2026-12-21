@@ -25,6 +25,7 @@ import platform
 import struct
 import sys
 import tempfile
+import time
 import weakref
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
@@ -1036,25 +1037,169 @@ def _safetensors_entry(path: Path, name: str) -> tuple[int, list[int], str]:
     return 8 + header_len + info["data_offsets"][0], info["shape"], info["dtype"]
 
 
+_ENGRAM_PAGE_CACHE_CHUNK_BYTES = 256 * 1024 * 1024
+_ENGRAM_PAGE_CACHE_CHECK_INTERVAL_S = 10.0
+_engram_disk_tables: weakref.WeakSet = weakref.WeakSet()
+_engram_gather_seq = 0
+_engram_next_page_cache_check = 0.0
+
+
+def _env_gib_bytes(name: str, default: float) -> int:
+    raw = os.getenv(name)
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        value = default
+    return int(value * 1024**3)
+
+
+def _mem_available_bytes() -> int | None:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
 def _map_rows(
     path: Path, offset: int, row_bytes: int, num_rows: int
-) -> tuple[mmap.mmap, torch.Tensor]:
+) -> tuple[mmap.mmap, torch.Tensor, int, int, int]:
     """Map ``num_rows`` rows of ``row_bytes`` at ``offset`` as a uint8 tensor.
 
     Copy-on-write, so the tensor is writable for torch without ever being
-    written: every page stays a clean, reclaimable page-cache page.
+    written: every page stays a clean, reclaimable page-cache page. Returns
+    the mapping, rows, file start offset, data padding and mapping length.
     """
     start = offset - offset % mmap.ALLOCATIONGRANULARITY
-    length = offset - start + num_rows * row_bytes
+    data_pad = offset - start
+    length = data_pad + num_rows * row_bytes
     with path.open("rb") as f:
         mapping = mmap.mmap(f.fileno(), length, offset=start, access=mmap.ACCESS_COPY)
     if sys.platform == "linux":
         # One row per lookup with no locality: readahead would only evict.
         mapping.madvise(mmap.MADV_RANDOM)
     rows = torch.frombuffer(
-        mapping, dtype=torch.uint8, count=num_rows * row_bytes, offset=offset - start
+        mapping, dtype=torch.uint8, count=num_rows * row_bytes, offset=data_pad
     )
-    return mapping, rows.view(num_rows, row_bytes)
+    return mapping, rows.view(num_rows, row_bytes), start, data_pad, length
+
+
+class _MappedTableSlice:
+    """A mapped file range plus per-chunk touch ages for page-cache eviction."""
+
+    __slots__ = (
+        "mapping",
+        "path",
+        "file_start",
+        "data_pad",
+        "mapping_len",
+        "row_bytes",
+        "chunk_bytes",
+        "last_touch",
+    )
+
+    def __init__(
+        self,
+        mapping: mmap.mmap,
+        path: str,
+        file_start: int,
+        data_pad: int,
+        mapping_len: int,
+        row_bytes: int,
+    ) -> None:
+        self.mapping = mapping
+        self.path = path
+        self.file_start = file_start
+        self.data_pad = data_pad
+        self.mapping_len = mapping_len
+        self.row_bytes = row_bytes
+        self.chunk_bytes = _ENGRAM_PAGE_CACHE_CHUNK_BYTES
+        self.last_touch = [-1] * max(
+            1, (mapping_len + self.chunk_bytes - 1) // self.chunk_bytes
+        )
+
+    def evict_chunk(self, idx: int, fd: int) -> int:
+        """Drop one chunk's PTEs and page-cache pages; return bytes evicted."""
+        start = idx * self.chunk_bytes
+        end = min(self.mapping_len, start + self.chunk_bytes)
+        if end <= start:
+            return 0
+        try:
+            self.mapping.madvise(mmap.MADV_DONTNEED, start, end - start)
+            os.posix_fadvise(
+                fd,
+                self.file_start + start,
+                end - start,
+                os.POSIX_FADV_DONTNEED,
+            )
+        except (OSError, ValueError):
+            return 0
+        self.last_touch[idx] = -1
+        return end - start
+
+
+def _maybe_evict_engram_page_cache() -> None:
+    """Keep Engram disk-table page cache within the available-memory budget.
+
+    The tables are mmap'd; their clean pages remain resident in the worker's
+    mappings until explicitly evicted, and ``drop_caches`` does not unmap
+    them. When ``MemAvailable`` falls below the low watermark, evict the
+    coldest touched chunks with ``MADV_DONTNEED`` + ``fadvise(DONTNEED)``
+    until the high watermark is restored. Linux only; a no-op elsewhere.
+    """
+    global _engram_next_page_cache_check
+    if sys.platform != "linux" or not _engram_disk_tables:
+        return
+    now = time.monotonic()
+    if now < _engram_next_page_cache_check:
+        return
+    _engram_next_page_cache_check = now + _ENGRAM_PAGE_CACHE_CHECK_INTERVAL_S
+    low = _env_gib_bytes("VLLM_ENGRAM_DISK_CACHE_LOW_GIB", 8.0)
+    high = _env_gib_bytes("VLLM_ENGRAM_DISK_CACHE_HIGH_GIB", 12.0)
+    available = _mem_available_bytes()
+    if available is None or available >= low:
+        return
+    target = high - available
+    if target <= 0 or not hasattr(os, "posix_fadvise"):
+        return
+    candidates: list[tuple[int, _MappedTableSlice, int]] = []
+    for table in list(_engram_disk_tables):
+        for sl in table._slices:
+            for idx, seq in enumerate(sl.last_touch):
+                if seq >= 0:
+                    candidates.append((seq, sl, idx))
+    if not candidates:
+        return
+    candidates.sort(key=lambda item: item[0])
+    fds: dict[str, int] = {}
+    evicted = 0
+    try:
+        for _, sl, idx in candidates:
+            if evicted >= target:
+                break
+            fd = fds.get(sl.path)
+            if fd is None:
+                try:
+                    fd = os.open(sl.path, os.O_RDONLY)
+                except OSError:
+                    fd = -1
+                fds[sl.path] = fd
+            if fd < 0:
+                continue
+            evicted += sl.evict_chunk(idx, fd)
+    finally:
+        for fd in fds.values():
+            if fd >= 0:
+                os.close(fd)
+    if evicted:
+        logger.info(
+            "Engram page-cache governor evicted %.2f GiB with %.2f GiB MemAvailable",
+            evicted / 1024**3,
+            (available + evicted) / 1024**3,
+        )
 
 
 def _engram_disk_weight_loader(
@@ -1086,6 +1231,7 @@ class EngramDiskTable:
         self.weight: torch.Tensor | None = None
         self.scales: torch.Tensor | None = None
         self._mappings: list[mmap.mmap] = []
+        self._slices: list[_MappedTableSlice] = []
         self._mapped_key: tuple[str, int, int, int] | None = None
         host = {"device": "cpu", "pin_memory": True}
         self._host_ids = torch.empty(max_rows, dtype=torch.int64, **host)
@@ -1149,6 +1295,7 @@ class EngramDiskTable:
             )
         mapped = []
         new_mappings: list[mmap.mmap] = []
+        new_slices: list[_MappedTableSlice] = []
         for tensor_key, width in ((weight_key, self.dim), (scale_key, self.scale_dim)):
             path = checkpoint_dir / weight_map[tensor_key]
             offset, shape, dtype = _safetensors_entry(path, tensor_key)
@@ -1166,14 +1313,37 @@ class EngramDiskTable:
                 raise ValueError(
                     f"Engram disk_offload: {tensor_key} has {shape[0]} rows"
                 )
-            mapping, rows = _map_rows(path, offset + row_start * width, width, num_rows)
+            mapping, rows, file_start, data_pad, mapping_len = _map_rows(
+                path, offset + row_start * width, width, num_rows
+            )
             new_mappings.append(mapping)
             mapped.append(rows)
+            new_slices.append(
+                _MappedTableSlice(
+                    mapping, str(path), file_start, data_pad, mapping_len, width
+                )
+            )
         self._mappings.extend(new_mappings)
+        self._slices.extend(new_slices)
         self.weight, self.scales = mapped
         self.num_rows = num_rows
         self._mapped_key = map_key
+        _engram_disk_tables.add(self)
         return True
+
+    def _mark_touched(self, rows: torch.Tensor) -> None:
+        if not rows.numel() or not self._slices:
+            return
+        global _engram_gather_seq
+        _engram_gather_seq += 1
+        seq = _engram_gather_seq
+        for sl in self._slices:
+            chunks = torch.unique(
+                (rows * sl.row_bytes + sl.data_pad) // sl.chunk_bytes,
+                sorted=False,
+            ).tolist()
+            for idx in chunks:
+                sl.last_touch[idx] = seq
 
     def gather(self, local_ids: torch.Tensor) -> int:
         """Stage the distinct rows of ``local_ids`` (rank-local, -1 = not owned).
@@ -1195,6 +1365,8 @@ class EngramDiskTable:
         skip = int(rows[0] < 0)
         rows = rows[skip:]
         count = rows.numel()
+        if count:
+            self._mark_touched(rows)
         torch.sub(inverse, skip, out=self._host_compact[:n])
         torch.index_select(self.weight, 0, rows, out=self._host_weight[:count])
         torch.index_select(self.scales, 0, rows, out=self._host_scales[:count])
@@ -1203,6 +1375,7 @@ class EngramDiskTable:
             self._host_weight[:count], non_blocking=True
         )
         self.compact_scales[:count].copy_(self._host_scales[:count], non_blocking=True)
+        _maybe_evict_engram_page_cache()
         return count
 
 
