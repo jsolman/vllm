@@ -1064,6 +1064,26 @@ def _mem_free_bytes() -> int | None:
     return None
 
 
+_LIBC = ctypes.CDLL(None, use_errno=True) if sys.platform == "linux" else None
+
+
+def _mapping_resident_bytes(mapping: mmap.mmap, start: int, length: int) -> int:
+    """Resident bytes in a mapped range, via mincore; length on failure."""
+    if _LIBC is None or not hasattr(_LIBC, "mincore") or length <= 0:
+        return length
+    try:
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(mapping)) + start
+        n_pages = (length + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+        vec = (ctypes.c_ubyte * n_pages)()
+        rc = _LIBC.mincore(ctypes.c_void_p(addr), ctypes.c_size_t(length), vec)
+        if rc != 0:
+            return length
+        resident = sum(1 for b in vec if b & 1)
+        return min(resident * mmap.PAGESIZE, length)
+    except (OSError, ValueError, TypeError):
+        return length
+
+
 def _map_rows(
     path: Path, offset: int, row_bytes: int, num_rows: int
 ) -> tuple[mmap.mmap, torch.Tensor, int, int, int]:
@@ -1127,6 +1147,10 @@ class _MappedTableSlice:
         end = min(self.mapping_len, start + self.chunk_bytes)
         if end <= start:
             return 0
+        resident = _mapping_resident_bytes(self.mapping, start, end - start)
+        if resident <= 0:
+            self.last_touch[idx] = -1
+            return 0
         try:
             self.mapping.madvise(mmap.MADV_DONTNEED, start, end - start)
             os.posix_fadvise(
@@ -1138,7 +1162,7 @@ class _MappedTableSlice:
         except (OSError, ValueError):
             return 0
         self.last_touch[idx] = -1
-        return end - start
+        return resident
 
 
 def _maybe_evict_engram_page_cache() -> None:

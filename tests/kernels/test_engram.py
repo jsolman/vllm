@@ -1523,7 +1523,9 @@ def test_engram_disk_page_cache_governor_evicts_touched_chunks(
         dim=dim, scale_dim=dim // 32, max_rows=8, device=torch.device("cuda")
     )
     table.map(tmp_path, 3, 0, num_rows)
-    table._mark_touched(torch.tensor([0, 10, 40], dtype=torch.int64))
+    rows = torch.tensor([0, 10, 40], dtype=torch.int64)
+    _ = table.weight[rows], table.scales[rows]
+    table._mark_touched(rows)
     weight_touch = table._slices[0].last_touch
     assert weight_touch[0] > 0
     assert weight_touch[2] > 0
