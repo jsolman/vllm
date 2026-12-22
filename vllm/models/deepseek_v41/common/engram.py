@@ -1053,11 +1053,11 @@ def _env_gib_bytes(name: str, default: float) -> int:
     return int(value * 1024**3)
 
 
-def _mem_available_bytes() -> int | None:
+def _mem_free_bytes() -> int | None:
     try:
         with open("/proc/meminfo") as f:
             for line in f:
-                if line.startswith("MemAvailable:"):
+                if line.startswith("MemFree:"):
                     return int(line.split()[1]) * 1024
     except OSError:
         pass
@@ -1146,9 +1146,11 @@ def _maybe_evict_engram_page_cache() -> None:
 
     The tables are mmap'd; their clean pages remain resident in the worker's
     mappings until explicitly evicted, and ``drop_caches`` does not unmap
-    them. When ``MemAvailable`` falls below the low watermark, evict the
-    coldest touched chunks with ``MADV_DONTNEED`` + ``fadvise(DONTNEED)``
-    until the high watermark is restored. Linux only; a no-op elsewhere.
+    them. Mapped file pages count toward page cache, so ``MemAvailable`` can
+    stay high while ``MemFree`` collapses; use ``MemFree`` directly. When it
+    falls below the low watermark, evict the coldest touched chunks with
+    ``MADV_DONTNEED`` + ``fadvise(DONTNEED)`` until the high watermark is
+    restored. Linux only; a no-op elsewhere.
     """
     global _engram_next_page_cache_check
     if sys.platform != "linux" or not _engram_disk_tables:
@@ -1159,10 +1161,10 @@ def _maybe_evict_engram_page_cache() -> None:
     _engram_next_page_cache_check = now + _ENGRAM_PAGE_CACHE_CHECK_INTERVAL_S
     low = _env_gib_bytes("VLLM_ENGRAM_DISK_CACHE_LOW_GIB", 8.0)
     high = _env_gib_bytes("VLLM_ENGRAM_DISK_CACHE_HIGH_GIB", 12.0)
-    available = _mem_available_bytes()
-    if available is None or available >= low:
+    free = _mem_free_bytes()
+    if free is None or free >= low:
         return
-    target = high - available
+    target = high - free
     if target <= 0 or not hasattr(os, "posix_fadvise"):
         return
     candidates: list[tuple[int, _MappedTableSlice, int]] = []
@@ -1196,9 +1198,9 @@ def _maybe_evict_engram_page_cache() -> None:
                 os.close(fd)
     if evicted:
         logger.info(
-            "Engram page-cache governor evicted %.2f GiB with %.2f GiB MemAvailable",
+            "Engram page-cache governor evicted %.2f GiB with %.2f GiB MemFree",
             evicted / 1024**3,
-            (available + evicted) / 1024**3,
+            (free + evicted) / 1024**3,
         )
 
 
